@@ -20,7 +20,7 @@ An audio-first AI companion for the Bluetooth earbuds you already own — with a
 
 > **Hackathon submission.** AUREL asks one question: what if the AI came through the earbuds you already wear, instead of another screen? It is a working Android-first prototype, not a pitch deck. Live voice, Sarvam speech, DeepSeek reasoning, on-device vision, translation, authentication and metering are wired end to end.
 
-**Try it:** [Demo site](https://vishruthsai123.github.io/Aurel/) · [Android demo APK](https://github.com/VishruthSai123/Aurel/releases/latest/download/aurel-demo-arm64.apk)
+**Demo site:** [vishruthsai123.github.io/Aurel](https://vishruthsai123.github.io/Aurel/)
 
 ## The idea
 
