@@ -384,7 +384,8 @@ async def _create_translation_room(session: dict[str, Any]) -> None:
                 metadata=_translation_room_metadata(session),
                 agents=[
                     api.RoomAgentDispatch(
-                        agent_name=settings.livekit_translate_agent_name
+                        agent_name=settings.livekit_translate_agent_name,
+                        metadata=_translation_room_metadata(session),
                     )
                 ],
             )

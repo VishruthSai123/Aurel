@@ -116,6 +116,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   Timer? _readyTimer;
   Timer? _speakerTimer;
   Timer? _expiryTimer;
+  Timer? _pingTimer;
   bool _speechWorker = false;
 
   bool get _solo => _mode == _InterpreterMode.solo;
@@ -142,6 +143,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     _readyTimer?.cancel();
     _speakerTimer?.cancel();
     _expiryTimer?.cancel();
+    _pingTimer?.cancel();
     _ttsCompleteSub?.cancel();
     _codeController.dispose();
     _scrollController.dispose();
@@ -417,16 +419,18 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         _setStage(_InterpreterStage.connecting);
       }
       _readyTimer?.cancel();
-      _readyTimer = Timer(const Duration(seconds: 25), () {
+      _readyTimer = Timer(const Duration(seconds: 40), () {
         if (mounted && !_agentReady && _stage != _InterpreterStage.ended) {
           _fail(
-            'The interpreter agent did not answer. Check that translation_agent.py is running, then retry.',
+            'The interpreter agent did not join in time. Retrying usually fixes this; if it repeats, check the LiveKit agent deployment.',
           );
         }
       });
       _sendControl({'type': 'ping'});
-      Timer(const Duration(seconds: 4), () {
-        if (mounted && !_agentReady) _sendControl({'type': 'ping'});
+      _pingTimer?.cancel();
+      _pingTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (!mounted || _ending || _agentReady) return;
+        _sendControl({'type': 'ping'});
       });
     } catch (error) {
       _fail('Could not connect the interpreter room. ${_messageFor(error)}');
@@ -481,6 +485,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   Future<void> _disposeRoom() async {
     _readyTimer?.cancel();
     _readyTimer = null;
+    _pingTimer?.cancel();
+    _pingTimer = null;
     _expiryTimer?.cancel();
     _expiryTimer = null;
     final listener = _events;
@@ -699,7 +705,14 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     if (decoded is! Map) return;
     final payload = Map<String, dynamic>.from(decoded);
     final packetSession = payload['session_id']?.toString() ?? '';
-    if (_session != null && packetSession != _session!.sessionId) return;
+    // Older agent builds could not read dispatch metadata and sent an empty
+    // session id. Accept those packets instead of timing out the whole screen;
+    // a non-empty mismatched id still rejects traffic from another session.
+    if (_session != null &&
+        packetSession.isNotEmpty &&
+        packetSession != _session!.sessionId) {
+      return;
+    }
     final seq = (payload['seq'] as num?)?.toInt() ?? 0;
     if (seq > 0 && seq <= _lastSeq) return;
     if (seq > 0) _lastSeq = seq;
@@ -727,6 +740,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
 
   void _handleReady(Map<String, dynamic> payload) {
     _readyTimer?.cancel();
+    _pingTimer?.cancel();
+    _pingTimer = null;
     _agentReady = true;
     final my = payload['my_language']?.toString();
     final peer = payload['peer_language']?.toString();
@@ -1018,6 +1033,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   void _fail(String message) {
     _clock?.cancel();
     _readyTimer?.cancel();
+    _pingTimer?.cancel();
+    _pingTimer = null;
     _interruptSpeech();
     if (!mounted) return;
     setState(() {

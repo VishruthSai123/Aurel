@@ -227,8 +227,14 @@ class InterpreterSession:
     # ------------------------------------------------------------------
 
     def _parse_room_metadata(self) -> None:
+        # Dispatch metadata is part of the job and is the most reliable place
+        # for the session config. Room metadata is a fallback; participant
+        # metadata is the last fallback and is applied in _register().
+        raw = getattr(getattr(self.ctx, "job", None), "metadata", None)
+        if not raw:
+            raw = self.room.metadata
         try:
-            metadata = json.loads(self.room.metadata or "{}")
+            metadata = json.loads(raw or "{}")
         except Exception:
             metadata = {}
         if not isinstance(metadata, dict):
@@ -242,7 +248,7 @@ class InterpreterSession:
             str(metadata.get("peer_language") or "")
         )
         if metadata.get("kind") != "aurel_translation":
-            log.warning("agent dispatched to a room without translation metadata")
+            log.warning("interpreter dispatch had no room metadata; using participant metadata")
 
     async def start(self) -> None:
         self._worker = asyncio.create_task(self._translation_worker())
@@ -321,9 +327,23 @@ class InterpreterSession:
 
     def _register(self, participant: rtc.RemoteParticipant) -> ParticipantRuntime:
         meta = self._metadata(participant)
+        # The dispatch metadata path is primary, but participant metadata is a
+        # complete fallback if a provider omits room/job metadata. That keeps a
+        # missing metadata field from silently dropping every ready packet.
+        if not self.session_id:
+            self.session_id = str(meta.get("session_id") or "")
+        meta_mode = str(meta.get("mode") or "")
+        if meta_mode in {"solo", "duo"}:
+            self.mode = meta_mode
         name = str(meta.get("name") or participant.name or "AUREL listener")[:80]
         my_language = _normalise_language(str(meta.get("my_language") or ""))
         peer_language = _normalise_language(str(meta.get("peer_language") or "")) or None
+        if not self.creator_language and my_language and (
+            self.mode == "solo" or str(meta.get("role") or "") == "creator"
+        ):
+            self.creator_language = my_language
+        if not self.peer_language and peer_language and self.mode == "solo":
+            self.peer_language = peer_language
         if not my_language and self.mode == "solo":
             my_language = self.creator_language
         if not peer_language and self.mode == "solo":
