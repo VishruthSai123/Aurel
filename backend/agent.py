@@ -135,7 +135,7 @@ def build_tts(language_code: str) -> sarvam.TTS:
         target_language_code=language_code,
         model=settings.sarvam_tts_model,
         speaker=settings.sarvam_tts_speaker or None,
-        speech_sample_rate=22050,
+        speech_sample_rate=24000,
         output_audio_codec="linear16",
         pace=settings.sarvam_tts_pace,
         min_buffer_size=30,

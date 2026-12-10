@@ -8,6 +8,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,11 @@ CONTROL_TOPIC = "aurel.translate.control"
 PROTOCOL_VERSION = 1
 MAX_TRANSCRIPT_CHARS = 2400
 MAX_QUEUE = 16
+# Sarvam can emit the same final transcript twice, or split one sentence into
+# two finals. The translator must not speak either twice.
+DUPLICATE_FINAL_WINDOW = 4.0
+PLAYBACK_GUARD_SECONDS = 45.0
+STALE_JOB_SECONDS = 20.0
 
 SCRIPT_LANGUAGES: tuple[tuple[str, tuple[str, str], set[str]], ...] = (
     ("Devanagari", ("\u0900", "\u097f"), {"hi-IN", "mr-IN"}),
@@ -62,6 +68,31 @@ def _clean_transcript(value: str | None) -> str:
 
 def _normalise_language(value: str | None) -> str:
     return providers.normalize_language(value)
+
+
+def _match_key(value: str) -> str:
+    """Normalise text for duplicate detection without changing the displayed text."""
+    return re.sub(r"[^\w\u0900-\u0dff]+", " ", (value or "").lower()).strip()
+
+
+def _is_repeated_transcript(previous: str, current: str) -> bool:
+    """Return True when a final is the same utterance Sarvam just emitted.
+
+    Exact repeats are always rejected inside the window. Prefix/suffix and
+    high-ratio matches catch the common ``interim -> final`` duplication where
+    one of the two results contains the other with punctuation differences.
+    """
+    a = _match_key(previous)
+    b = _match_key(current)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 10 and len(b) >= 10 and (a in b or b in a):
+        shorter, longer = sorted((len(a), len(b)))
+        if longer and shorter / longer >= 0.85:
+            return True
+    return SequenceMatcher(None, a, b).ratio() >= 0.92
 
 
 def solo_play_for(direction: str, ambiguous: bool) -> str:
@@ -128,6 +159,16 @@ class ParticipantRuntime:
     track_sid: str | None = None
     task: asyncio.Task[Any] | None = None
     ready_sent: bool = False
+    last_final_text: str = ""
+    last_final_at: float = 0.0
+    last_final_index: int = 0
+    playback_token: str = ""
+    playback_until: float = 0.0
+    cancelled_at: float = 0.0
+
+    @property
+    def playback_active(self) -> bool:
+        return time.monotonic() < self.playback_until
 
     def begin_segment(self) -> str:
         self.segment_counter += 1
@@ -177,6 +218,8 @@ class InterpreterSession:
         )
         self._worker: asyncio.Task[Any] | None = None
         self._usage_tasks: set[asyncio.Task[Any]] = set()
+        self._playback_deadlines: dict[str, float] = {}
+        self._playback_tokens: dict[str, str] = {}
         self._parse_room_metadata()
 
     # ------------------------------------------------------------------
@@ -341,6 +384,8 @@ class InterpreterSession:
         self, participant: rtc.RemoteParticipant
     ) -> None:
         runtime = self.participants.pop(participant.identity, None)
+        self._playback_deadlines.pop(participant.identity, None)
+        self._playback_tokens.pop(participant.identity, None)
         if runtime is not None:
             await self._stop_runtime(runtime)
         await self._send_ready()
@@ -504,7 +549,9 @@ class InterpreterSession:
             num_channels=1,
             frame_size_ms=20,
         )
-        pump_task = asyncio.create_task(self._pump_audio(stream, audio_stream))
+        pump_task = asyncio.create_task(
+            self._pump_audio(runtime, stream, audio_stream)
+        )
         events_task = asyncio.create_task(
             self._consume_events(runtime, stream, stt_language)
         )
@@ -547,12 +594,26 @@ class InterpreterSession:
 
     async def _pump_audio(
         self,
+        runtime: ParticipantRuntime,
         stream: stt.SpeechStream,
         audio_stream: rtc.AudioStream,
     ) -> None:
         async for event in audio_stream:
             if self._closing:
                 break
+            # The client plays translated speech through this participant's
+            # phone speaker. Keep our own TTS out of STT, but push digital
+            # silence instead of starving the provider socket: a long playback
+            # must not look like a dead audio track and force a reconnect.
+            if runtime.playback_active or self._room_playback_active():
+                stream.push_frame(
+                    rtc.AudioFrame.create(
+                        16000,
+                        1,
+                        event.frame.samples_per_channel,
+                    )
+                )
+                continue
             stream.push_frame(event.frame)
         try:
             stream.end_input()
@@ -568,6 +629,11 @@ class InterpreterSession:
         async for event in stream:
             if self._closing:
                 break
+            if runtime.playback_active or self._room_playback_active():
+                # Ignore every recognizer event while this phone is speaking.
+                # The client also mutes its track; this is the server-side
+                # guard for the few frames that race the mute.
+                continue
             if event.type == stt.SpeechEventType.START_OF_SPEECH:
                 runtime.begin_segment()
                 await self._send(
@@ -610,6 +676,20 @@ class InterpreterSession:
                     reliable=False,
                 )
             elif event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                now = time.monotonic()
+                if (
+                    runtime.last_final_text
+                    and now - runtime.last_final_at <= DUPLICATE_FINAL_WINDOW
+                    and _is_repeated_transcript(runtime.last_final_text, text)
+                ):
+                    log.info(
+                        "duplicate final dropped identity=%s chars=%d",
+                        runtime.identity,
+                        len(text),
+                    )
+                    runtime.partial_text = ""
+                    runtime.current_segment = None
+                    continue
                 if runtime.current_segment is None:
                     runtime.begin_segment()
                 segment_id = runtime.current_segment
@@ -618,6 +698,9 @@ class InterpreterSession:
                 runtime.confidence = confidence
                 runtime.partial_text = ""
                 runtime.current_segment = None
+                runtime.last_final_text = text
+                runtime.last_final_at = now
+                runtime.last_final_index = segment_index
                 source_language = language or runtime.my_language
                 try:
                     self._translation_queue.put_nowait(
@@ -693,6 +776,20 @@ class InterpreterSession:
                 return participant
         return None
 
+    def _room_playback_active(self) -> bool:
+        """True while any phone in the room is playing translated speech.
+
+        Both microphones pause for the clip. This blocks self-echo on the
+        speaking phone and cross-phone echo when the two devices are close
+        enough for one speaker to reach the other microphone.
+        """
+        now = time.monotonic()
+        for identity, deadline in list(self._playback_deadlines.items()):
+            if deadline <= now:
+                self._playback_deadlines.pop(identity, None)
+                self._playback_tokens.pop(identity, None)
+        return bool(self._playback_deadlines)
+
     def _route_solo(
         self,
         runtime: ParticipantRuntime,
@@ -726,6 +823,16 @@ class InterpreterSession:
     async def _translate_job(self, job: TranslationJob) -> None:
         runtime = self.participants.get(job.identity)
         if runtime is None:
+            return
+        if (
+            job.created_at < runtime.cancelled_at
+            or time.monotonic() - job.created_at > STALE_JOB_SECONDS
+        ):
+            log.info(
+                "cancelled translation dropped identity=%s segment=%s",
+                job.identity,
+                job.segment_id,
+            )
             return
         if runtime.max_segments > 0 and runtime.segments_used >= runtime.max_segments:
             await self._send_error(
@@ -787,6 +894,13 @@ class InterpreterSession:
                 context=list(self.context),
                 speaker_name=label,
             )
+        if job.created_at < runtime.cancelled_at:
+            log.info(
+                "translation finished after an interrupt identity=%s segment=%s",
+                job.identity,
+                job.segment_id,
+            )
+            return
         translation = _clean_transcript(translation) or translation.strip()
         if not translation:
             raise providers.ProviderError("Empty translation")
@@ -964,7 +1078,46 @@ class InterpreterSession:
         kind = str(payload.get("type") or "")
         if kind == "ping" and sender:
             asyncio.create_task(self._send_ready())
+        elif kind in {"playback_started", "playback_start"} and sender:
+            runtime = self.participants.get(sender)
+            if runtime is not None:
+                token = str(payload.get("token") or "")
+                runtime.playback_token = token
+                runtime.playback_until = time.monotonic() + PLAYBACK_GUARD_SECONDS
+                runtime.current_segment = None
+                runtime.partial_text = ""
+                self._playback_tokens[sender] = token
+                self._playback_deadlines[sender] = (
+                    time.monotonic() + PLAYBACK_GUARD_SECONDS
+                )
+                log.info(
+                    "interpreter playback gate closed identity=%s segment=%s",
+                    sender,
+                    str(payload.get("segment_id") or "?")[:40],
+                )
+        elif kind in {"playback_finished", "playback_stopped"} and sender:
+            runtime = self.participants.get(sender)
+            if runtime is not None:
+                token = str(payload.get("token") or "")
+                active_token = self._playback_tokens.get(sender, "")
+                if not token or not active_token or token == active_token:
+                    runtime.playback_until = 0.0
+                    runtime.playback_token = ""
+                    self._playback_deadlines.pop(sender, None)
+                    self._playback_tokens.pop(sender, None)
+                    log.info("interpreter playback gate opened identity=%s", sender)
         elif kind == "interrupt" and sender:
+            runtime = self.participants.get(sender)
+            if runtime is not None:
+                # Invalidate any translation already in flight so it cannot
+                # arrive after the user has taken the floor.
+                runtime.cancelled_at = time.monotonic()
+                runtime.current_segment = None
+                runtime.partial_text = ""
+                runtime.playback_until = 0.0
+                runtime.playback_token = ""
+                self._playback_deadlines.pop(sender, None)
+                self._playback_tokens.pop(sender, None)
             dropped = 0
             while not self._translation_queue.empty():
                 try:

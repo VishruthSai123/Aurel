@@ -110,5 +110,17 @@ class TurnPolicyTests(unittest.TestCase):
         self.assertLessEqual(settings.voice_aec_warmup_duration, 6.0)
 
 
+class SpeechTextTests(unittest.TestCase):
+    def test_tts_strips_markdown_and_links(self) -> None:
+        chunks = providers._tts_chunks(
+            "**Hello** there. [Read this](https://example.com) and `wait`."
+        )
+        spoken = " ".join(chunks)
+        self.assertNotIn("*", spoken)
+        self.assertNotIn("https://", spoken)
+        self.assertNotIn("`", spoken)
+        self.assertIn("Read this", spoken)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

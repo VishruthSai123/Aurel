@@ -492,7 +492,13 @@ async def transcribe(audio: bytes, filename: str, language: str = "en-IN") -> st
 
 
 def _tts_chunks(text: str, size: int = 450) -> list[str]:
-    clean = re.sub(r"\s+", " ", text).strip()
+    # Strip Markdown/URLs before the provider speaks. This keeps model output
+    # from being read as literal asterisks, hashes or links in every feature.
+    clean = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+    clean = re.sub(r"https?://\S+", " ", clean)
+    clean = re.sub(r"[*_#>`~|]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
         return []
     sentences = re.split(r"(?<=[.!?])\s+", clean)
@@ -540,7 +546,7 @@ async def synthesize(text: str, language: str | None = None) -> tuple[bytes, str
                         "speaker": settings.sarvam_tts_speaker,
                         "model": settings.sarvam_tts_model,
                         "pace": settings.sarvam_tts_pace,
-                        "speech_sample_rate": 22050,
+                        "speech_sample_rate": 24000,
                         "output_audio_codec": "mp3",
                     },
                 )

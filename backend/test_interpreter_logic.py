@@ -44,6 +44,33 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(agent._clean_transcript("..."), "")
         self.assertEqual(agent._clean_transcript(None), "")
 
+    def test_repeated_final_is_detected(self) -> None:
+        self.assertTrue(
+            agent._is_repeated_transcript(
+                "Where is the market?", "where is the market"
+            )
+        )
+        self.assertTrue(
+            agent._is_repeated_transcript(
+                "The market is near the station.",
+                "market is near the station",
+            )
+        )
+
+    def test_a_longer_continuation_is_not_swallowed(self) -> None:
+        self.assertFalse(
+            agent._is_repeated_transcript(
+                "I want to go",
+                "I want to go to the market",
+            )
+        )
+        self.assertFalse(
+            agent._is_repeated_transcript(
+                "We should meet tomorrow",
+                "We should meet tomorrow at ten",
+            )
+        )
+
 
 class SoloRoutingTests(unittest.TestCase):
     def setUp(self) -> None:

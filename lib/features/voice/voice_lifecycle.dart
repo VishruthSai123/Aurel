@@ -23,19 +23,18 @@ enum VoicePhase {
 /// The agent's conversational state reported by LiveKit.
 enum VoiceAgentTurn { initializing, idle, listening, thinking, speaking }
 
-typedef VoiceTransition = void Function(
-  VoicePhase from,
-  VoicePhase to,
-  String reason,
-);
+typedef VoiceTransition =
+    void Function(VoicePhase from, VoicePhase to, String reason);
 
 /// Pure state machine for the live voice screen.
 ///
 /// Normal STT is not a client concern: LiveKit's agent pipeline holds STT
 /// events while the agent is speaking and only releases them after the
 /// adaptive interruption detector accepts a genuine user barge-in. This class
-/// mirrors those authoritative transitions without ever disabling the
-/// microphone for ordinary turns.
+/// mirrors those authoritative transitions. The screen additionally closes
+/// the microphone track for the whole spoken answer to guarantee that TTS can
+/// never be transcribed as a second turn; the explicit Interrupt button opens
+/// the mic again.
 class VoiceLifecycle {
   VoiceLifecycle({this.onTransition});
 
@@ -51,7 +50,8 @@ class VoiceLifecycle {
   bool get hasConversation => _hasConversation;
 
   bool get isAgentSpeaking =>
-      _phase == VoicePhase.speaking || _phase == VoicePhase.interruptionCandidate;
+      _phase == VoicePhase.speaking ||
+      _phase == VoicePhase.interruptionCandidate;
 
   bool get isLive =>
       _phase == VoicePhase.listening ||
@@ -180,10 +180,7 @@ class VoiceLifecycle {
         if (_phase == VoicePhase.ended || _phase == VoicePhase.speechDetected) {
           return;
         }
-        _set(
-          _muted ? VoicePhase.muted : VoicePhase.listening,
-          'agent ready',
-        );
+        _set(_muted ? VoicePhase.muted : VoicePhase.listening, 'agent ready');
     }
   }
 

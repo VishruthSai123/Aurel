@@ -51,6 +51,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   bool _tearingDown = false;
   bool _recoveryInFlight = false;
   bool _manualInterruptPending = false;
+  bool _agentSpeaking = false;
   Future<void>? _teardownFuture;
   bool _localSpeaking = false;
   bool _showTranscript = true;
@@ -68,6 +69,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   Timer? _interruptWatchdog;
   Timer? _startupWatchdog;
   Timer? _agentJoinTimer;
+  Timer? _micResumeTimer;
 
   bool get _agentReady {
     final session = _session;
@@ -102,6 +104,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     _interruptWatchdog?.cancel();
     _startupWatchdog?.cancel();
     _agentJoinTimer?.cancel();
+    _micResumeTimer?.cancel();
     _playbackSettle.dispose();
     final listener = _roomListener;
     _roomListener = null;
@@ -149,7 +152,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     try {
       final current = await Permission.microphone.status;
       final micGranted =
-          current.isGranted || (await Permission.microphone.request()).isGranted;
+          current.isGranted ||
+          (await Permission.microphone.request()).isGranted;
       if (micGranted && defaultTargetPlatform == TargetPlatform.android) {
         // Needed on Android 12+ so the WebRTC audio switch can hand routing to
         // a connected Bluetooth headset. Do not fail the session if the user
@@ -453,12 +457,15 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
 
   void _onActiveSpeakers(List<lk.Participant> speakers) {
     final session = _session;
-    if (session == null || session.room.connectionState != lk.ConnectionState.connected) {
+    if (session == null ||
+        session.room.connectionState != lk.ConnectionState.connected) {
       return;
     }
     final local = session.room.localParticipant;
     if (local == null) return;
-    final localActive = speakers.any((participant) => participant.identity == local.identity);
+    final localActive = speakers.any(
+      (participant) => participant.identity == local.identity,
+    );
     if (!localActive) {
       final wasLocalSpeaking = _localSpeaking;
       _localSpeaking = false;
@@ -478,13 +485,17 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     _localSpeaking = true;
     _candidateVerdictTimer?.cancel();
     _candidateVerdictTimer = null;
+    // The mic is intentionally closed while AUREL speaks. Ignore residual
+    // level events instead of showing a barge-in candidate that cannot be used.
+    if (_agentSpeaking) return;
     _interruptionGate.update(
       speaking: true,
       audioLevel: local.audioLevel,
       now: DateTime.now(),
     );
 
-    if (_phase == VoicePhase.listening || _phase == VoicePhase.resumingListening) {
+    if (_phase == VoicePhase.listening ||
+        _phase == VoicePhase.resumingListening) {
       _lifecycle.userSpeechStarted();
       return;
     }
@@ -534,7 +545,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
         _scheduleRecovery(sessionError.message);
         return;
       }
-      debugPrint('[aurel.voice] non-fatal session error: ${sessionError.message}');
+      debugPrint(
+        '[aurel.voice] non-fatal session error: ${sessionError.message}',
+      );
     }
     final connected = session.connectionState == lk.ConnectionState.connected;
     if (!connected) {
@@ -560,6 +573,22 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       return;
     }
     _agentJoinTimer?.cancel();
+
+    final speaking =
+        agentState == lk.AgentState.speaking && !_manualInterruptPending;
+    if (speaking != _agentSpeaking) {
+      _agentSpeaking = speaking;
+      _micResumeTimer?.cancel();
+      if (speaking) {
+        unawaited(_applyMicState());
+      } else {
+        // A short tail guard keeps the last few buffered TTS frames out of STT
+        // after the agent's state flips to listening.
+        _micResumeTimer = Timer(const Duration(milliseconds: 450), () {
+          if (mounted && !_agentSpeaking) unawaited(_applyMicState());
+        });
+      }
+    }
 
     if (_manualInterruptPending) {
       if (agentState == lk.AgentState.speaking) {
@@ -610,12 +639,12 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   }
 
   VoiceAgentTurn _mapAgentState(lk.AgentState state) => switch (state) {
-        lk.AgentState.initializing => VoiceAgentTurn.initializing,
-        lk.AgentState.idle => VoiceAgentTurn.idle,
-        lk.AgentState.listening => VoiceAgentTurn.listening,
-        lk.AgentState.thinking => VoiceAgentTurn.thinking,
-        lk.AgentState.speaking => VoiceAgentTurn.speaking,
-      };
+    lk.AgentState.initializing => VoiceAgentTurn.initializing,
+    lk.AgentState.idle => VoiceAgentTurn.idle,
+    lk.AgentState.listening => VoiceAgentTurn.listening,
+    lk.AgentState.thinking => VoiceAgentTurn.thinking,
+    lk.AgentState.speaking => VoiceAgentTurn.speaking,
+  };
 
   void _scheduleRecovery(String reason) {
     if (_ending || _starting || _tearingDown || !mounted) return;
@@ -759,9 +788,14 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     if (room.connectionState != lk.ConnectionState.connected) return;
     final local = room.localParticipant;
     if (local == null) return;
+    // The microphone track is closed for the whole spoken answer. That is the
+    // strongest echo guard: the agent cannot transcribe its own TTS, so a
+    // single answer can never become a second phantom turn. The explicit
+    // Interrupt button opens the mic again when the listener wants to talk.
+    final shouldEnable = !_muted && !_agentSpeaking;
     try {
-      await local.setMicrophoneEnabled(!_muted);
-      debugPrint('[aurel.voice] microphone enabled=${!_muted}');
+      await local.setMicrophoneEnabled(shouldEnable);
+      debugPrint('[aurel.voice] microphone enabled=$shouldEnable');
     } catch (error) {
       debugPrint('[aurel.voice] could not set microphone state: $error');
       if (failFast) {
@@ -799,16 +833,15 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   Future<void> _toggleMute() async {
     final session = _session;
     if (session == null) return;
-    // Only an explicit user action may stop microphone capture. Agent speech
-    // never mutes the track: LiveKit's recognizer holds normal STT events
-    // while the agent speaks and lets only accepted adaptive barge-ins through.
+    // User mute and the automatic speaking gate are separate. Unmuting while
+    // AUREL is still speaking keeps the track closed until playback settles.
     final next = !_muted;
     setState(() {
       _muted = next;
       _lifecycle.setMuted(next);
     });
     try {
-      await session.room.localParticipant?.setMicrophoneEnabled(!next);
+      await _applyMicState();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -843,6 +876,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
           agentState == lk.AgentState.speaking) {
         debugPrint('[aurel.voice] interrupt did not reach the agent');
         _manualInterruptPending = false;
+        _agentSpeaking = true;
+        unawaited(_applyMicState());
         _lifecycle.applyAgentTurn(
           VoiceAgentTurn.speaking,
           connected: true,
@@ -863,12 +898,26 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
         reliable: true,
         topic: 'aurel.control',
       );
+      // The user explicitly took the floor. Open the mic now instead of
+      // waiting for the agent attribute to catch up; the playback gate below
+      // already silenced the local TTS track.
+      _agentSpeaking = false;
+      _micResumeTimer?.cancel();
+      _micResumeTimer = Timer(const Duration(milliseconds: 180), () {
+        if (mounted && !_agentSpeaking) unawaited(_applyMicState());
+      });
       if (mounted) {
-        showAurToast(context, 'Interrupt sent', icon: Icons.stop_circle_outlined);
+        showAurToast(
+          context,
+          'Interrupt sent',
+          icon: Icons.stop_circle_outlined,
+        );
       }
     } catch (_) {
       _manualInterruptPending = false;
       if (mounted) {
+        _agentSpeaking = true;
+        unawaited(_applyMicState());
         _lifecycle.applyAgentTurn(
           VoiceAgentTurn.speaking,
           connected: true,
@@ -898,7 +947,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
             session == null
                 ? 'The selected language is saved for the next live session.'
                 : 'Switching language updates AUREL’s speech recognition and voice '
-                    'for this session. The conversation language never changes by itself.',
+                      'for this session. The conversation language never changes by itself.',
             style: AurType.sansStyle(
               context,
               size: 11.5,
@@ -916,9 +965,16 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                   Navigator.of(context).pop();
                   unawaited(_switchLanguage(language.code));
                 },
-                padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13),
-                color: selected ? context.aur.brass.withValues(alpha: 0.08) : null,
-                borderColor: selected ? context.aur.brass.withValues(alpha: 0.3) : null,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 15,
+                  vertical: 13,
+                ),
+                color: selected
+                    ? context.aur.brass.withValues(alpha: 0.08)
+                    : null,
+                borderColor: selected
+                    ? context.aur.brass.withValues(alpha: 0.3)
+                    : null,
                 child: Row(
                   children: [
                     Text(
@@ -927,7 +983,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                         context,
                         size: 13,
                         weight: selected ? FontWeight.w600 : FontWeight.w400,
-                        color: selected ? context.aur.brassText : context.aur.ink,
+                        color: selected
+                            ? context.aur.brassText
+                            : context.aur.ink,
                       ),
                     ),
                     const Spacer(),
@@ -941,7 +999,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                     ),
                     if (selected) ...[
                       const SizedBox(width: 8),
-                      Icon(Icons.check_rounded, size: 16, color: context.aur.brass),
+                      Icon(
+                        Icons.check_rounded,
+                        size: 16,
+                        color: context.aur.brass,
+                      ),
                     ],
                   ],
                 ),
@@ -1012,7 +1074,12 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
               const SizedBox(height: 8),
               Text(
                 'Your text goes to the same live session. AUREL will answer with voice.',
-                style: AurType.sansStyle(context, size: 12, color: aur.inkMuted, height: 1.5),
+                style: AurType.sansStyle(
+                  context,
+                  size: 12,
+                  color: aur.inkMuted,
+                  height: 1.5,
+                ),
               ),
               const SizedBox(height: 16),
               TextField(
@@ -1021,7 +1088,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                 minLines: 2,
                 maxLines: 4,
                 style: AurType.sansStyle(context, size: 14),
-                decoration: const InputDecoration(hintText: 'What do you want to say?'),
+                decoration: const InputDecoration(
+                  hintText: 'What do you want to say?',
+                ),
                 onChanged: (_) => setSheetState(() {}),
               ),
               const SizedBox(height: 16),
@@ -1086,7 +1155,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                   shape: BoxShape.circle,
                   color: context.aur.brass.withValues(alpha: 0.12),
                 ),
-                child: Icon(Icons.check_rounded, size: 19, color: context.aur.brass),
+                child: Icon(
+                  Icons.check_rounded,
+                  size: 19,
+                  color: context.aur.brass,
+                ),
               ),
               const SizedBox(width: 12),
               Text('Session ended', style: AurType.display(context, size: 31)),
@@ -1095,7 +1168,12 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
           const SizedBox(height: 16),
           Text(
             'The microphone was released. This was a real live session using LiveKit and Sarvam.',
-            style: AurType.sansStyle(context, size: 12.5, color: context.aur.inkMuted, height: 1.5),
+            style: AurType.sansStyle(
+              context,
+              size: 12.5,
+              color: context.aur.inkMuted,
+              height: 1.5,
+            ),
           ),
           const SizedBox(height: 18),
           AurCard(
@@ -1130,7 +1208,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       final text = message.content.text.trim();
       if (text.isEmpty) continue;
       final isUser =
-          message.content is lk.UserTranscript || message.content is lk.UserInput;
+          message.content is lk.UserTranscript ||
+          message.content is lk.UserInput;
       lines.add(_TranscriptLine(text: text, user: isUser));
     }
     return lines;
@@ -1139,49 +1218,54 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   int get _turns => _transcriptLines.where((line) => line.user).length;
 
   OrbState get _orbState => switch (_phase) {
-        VoicePhase.idle => OrbState.idle,
-        VoicePhase.connecting || VoicePhase.recovering => OrbState.connecting,
-        VoicePhase.listening || VoicePhase.speechDetected => OrbState.listening,
-        VoicePhase.processing || VoicePhase.generatingResponse => OrbState.thinking,
-        VoicePhase.speaking || VoicePhase.interruptionCandidate => OrbState.speaking,
-        VoicePhase.interrupted || VoicePhase.resumingListening => OrbState.interrupted,
-        VoicePhase.muted => OrbState.muted,
-        VoicePhase.error || VoicePhase.ended => OrbState.idle,
-      };
+    VoicePhase.idle => OrbState.idle,
+    VoicePhase.connecting || VoicePhase.recovering => OrbState.connecting,
+    VoicePhase.listening || VoicePhase.speechDetected => OrbState.listening,
+    VoicePhase.processing || VoicePhase.generatingResponse => OrbState.thinking,
+    VoicePhase.speaking ||
+    VoicePhase.interruptionCandidate => OrbState.speaking,
+    VoicePhase.interrupted ||
+    VoicePhase.resumingListening => OrbState.interrupted,
+    VoicePhase.muted => OrbState.muted,
+    VoicePhase.error || VoicePhase.ended => OrbState.idle,
+  };
 
   String get _stateTitle => switch (_phase) {
-        VoicePhase.idle => 'Live session',
-        VoicePhase.connecting => 'Connecting',
-        VoicePhase.listening => 'I’m listening',
-        VoicePhase.speechDetected => 'I hear you',
-        VoicePhase.processing => 'One moment',
-        VoicePhase.generatingResponse => 'Thinking',
-        VoicePhase.speaking => 'AUREL is speaking',
-        VoicePhase.interruptionCandidate => 'Listening to you',
-        VoicePhase.interrupted => 'Go ahead',
-        VoicePhase.resumingListening => 'Listening again',
-        VoicePhase.recovering => 'Reconnecting',
-        VoicePhase.muted => 'Microphone muted',
-        VoicePhase.error => 'Session dropped',
-        VoicePhase.ended => 'Session ended',
-      };
+    VoicePhase.idle => 'Live session',
+    VoicePhase.connecting => 'Connecting',
+    VoicePhase.listening => 'I’m listening',
+    VoicePhase.speechDetected => 'I hear you',
+    VoicePhase.processing => 'One moment',
+    VoicePhase.generatingResponse => 'Thinking',
+    VoicePhase.speaking => 'AUREL is speaking',
+    VoicePhase.interruptionCandidate => 'Listening to you',
+    VoicePhase.interrupted => 'Go ahead',
+    VoicePhase.resumingListening => 'Listening again',
+    VoicePhase.recovering => 'Reconnecting',
+    VoicePhase.muted => 'Microphone muted',
+    VoicePhase.error => 'Session dropped',
+    VoicePhase.ended => 'Session ended',
+  };
 
   String get _stateCaption => switch (_phase) {
-        VoicePhase.idle => 'Ready when you are.',
-        VoicePhase.connecting => 'Opening a secure room and waking the agent…',
-        VoicePhase.listening => 'Speak naturally. Your microphone is live.',
-        VoicePhase.speechDetected => 'Take your time. I’ll wait until you finish.',
-        VoicePhase.processing => 'Turning that into a short spoken answer.',
-        VoicePhase.generatingResponse => 'Composing the answer in ${AurelLanguages.name(_conversationLanguage)}.',
-        VoicePhase.speaking => 'Speak naturally to interrupt, or tap the orb.',
-        VoicePhase.interruptionCandidate => 'Waiting for AUREL to stop.',
-        VoicePhase.interrupted => 'Output stopped. Nothing stale will play.',
-        VoicePhase.resumingListening => 'Playback finished. Microphone is live.',
-        VoicePhase.recovering => 'The audio session is being restored. Stay on this screen.',
-        VoicePhase.muted => 'Unmute when you’re ready.',
-        VoicePhase.error => _error,
-        VoicePhase.ended => 'The live session has ended.',
-      };
+    VoicePhase.idle => 'Ready when you are.',
+    VoicePhase.connecting => 'Opening a secure room and waking the agent…',
+    VoicePhase.listening => 'Speak naturally. Your microphone is live.',
+    VoicePhase.speechDetected => 'Take your time. I’ll wait until you finish.',
+    VoicePhase.processing => 'Turning that into a short spoken answer.',
+    VoicePhase.generatingResponse =>
+      'Composing the answer in ${AurelLanguages.name(_conversationLanguage)}.',
+    VoicePhase.speaking =>
+      'The mic is off while AUREL speaks. Tap Interrupt to talk.',
+    VoicePhase.interruptionCandidate => 'Tap Interrupt to take the microphone.',
+    VoicePhase.interrupted => 'Output stopped. Nothing stale will play.',
+    VoicePhase.resumingListening => 'Playback finished. Microphone is live.',
+    VoicePhase.recovering =>
+      'The audio session is being restored. Stay on this screen.',
+    VoicePhase.muted => 'Unmute when you’re ready.',
+    VoicePhase.error => _error,
+    VoicePhase.ended => 'The live session has ended.',
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -1191,7 +1275,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     final visible = lines.length > 5 ? lines.sublist(lines.length - 5) : lines;
     final route = app.hasDevice ? app.device.name : 'Phone speaker';
     final timer = formatDuration(Duration(seconds: _seconds));
-    final languageName = AurelLanguages.name(_conversationLanguage).toUpperCase();
+    final languageName = AurelLanguages.name(
+      _conversationLanguage,
+    ).toUpperCase();
 
     return PopScope(
       canPop: _ending,
@@ -1221,7 +1307,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                               width: 5,
                               height: 5,
                               decoration: BoxDecoration(
-                                color: _phase == VoicePhase.error ||
+                                color:
+                                    _phase == VoicePhase.error ||
                                         _phase == VoicePhase.recovering
                                     ? aur.danger
                                     : aur.success,
@@ -1259,11 +1346,18 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                           onTap: _pickLanguage,
                           borderRadius: BorderRadius.circular(8),
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Icon(Icons.translate_rounded, size: 9, color: aur.inkFaint),
+                                Icon(
+                                  Icons.translate_rounded,
+                                  size: 9,
+                                  color: aur.inkFaint,
+                                ),
                                 const SizedBox(width: 4),
                                 Flexible(
                                   child: Text(
@@ -1299,11 +1393,14 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                     ),
                   ),
                   GlassIconButton(
-                    icon: _showTranscript ? Icons.notes_rounded : Icons.notes_outlined,
+                    icon: _showTranscript
+                        ? Icons.notes_rounded
+                        : Icons.notes_outlined,
                     tooltip: 'Toggle transcript',
                     size: 40,
                     color: _showTranscript ? aur.brass : aur.inkMuted,
-                    onTap: () => setState(() => _showTranscript = !_showTranscript),
+                    onTap: () =>
+                        setState(() => _showTranscript = !_showTranscript),
                   ),
                 ],
               ),
@@ -1318,14 +1415,14 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                     AurOrb(
                       state: _orbState,
                       size: 250,
-                      label: _phase == VoicePhase.speaking ||
+                      label:
+                          _phase == VoicePhase.speaking ||
                               _phase == VoicePhase.interruptionCandidate
                           ? 'Tap to interrupt'
                           : (_phase == VoicePhase.listening ? 'Live' : null),
                       onTap: switch (_phase) {
                         VoicePhase.speaking ||
-                        VoicePhase.interruptionCandidate =>
-                          _interrupt,
+                        VoicePhase.interruptionCandidate => _interrupt,
                         VoicePhase.muted => _toggleMute,
                         VoicePhase.error => _start,
                         _ => null,
@@ -1356,7 +1453,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                       Text(
                         _app.apiBaseUrl,
                         textAlign: TextAlign.center,
-                        style: AurType.monoStyle(context, size: 8, color: aur.inkFaint),
+                        style: AurType.monoStyle(
+                          context,
+                          size: 8,
+                          color: aur.inkFaint,
+                        ),
                       ),
                       const SizedBox(height: 12),
                       Wrap(
@@ -1393,7 +1494,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                             Text(
                               _stateTitle,
                               textAlign: TextAlign.center,
-                              style: AurType.display(context, size: 31, height: 1.02),
+                              style: AurType.display(
+                                context,
+                                size: 31,
+                                height: 1.02,
+                              ),
                             ),
                             const SizedBox(height: 7),
                             ConstrainedBox(
@@ -1433,7 +1538,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                       const SizedBox(height: 18),
                       Text(
                         'Your real transcript will appear here.',
-                        style: AurType.sansStyle(context, size: 10, color: aur.inkFaint),
+                        style: AurType.sansStyle(
+                          context,
+                          size: 10,
+                          color: aur.inkFaint,
+                        ),
                       ),
                     ],
                     const SizedBox(height: 18),
@@ -1450,7 +1559,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                 border: Border.all(color: aur.hairline.withValues(alpha: 0.9)),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: aur.isDark ? 0.35 : 0.08),
+                    color: Colors.black.withValues(
+                      alpha: aur.isDark ? 0.35 : 0.08,
+                    ),
                     blurRadius: 24,
                     offset: const Offset(0, 10),
                   ),
@@ -1459,7 +1570,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
               child: Row(
                 children: [
                   _Control(
-                    icon: _muted ? Icons.mic_off_rounded : Icons.mic_none_rounded,
+                    icon: _muted
+                        ? Icons.mic_off_rounded
+                        : Icons.mic_none_rounded,
                     label: _muted ? 'Unmute' : 'Mute',
                     tint: _muted ? aur.danger : aur.inkMuted,
                     onTap: _toggleMute,
@@ -1479,7 +1592,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                           borderRadius: BorderRadius.circular(17),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFFD96553).withValues(alpha: 0.24),
+                              color: const Color(
+                                0xFFD96553,
+                              ).withValues(alpha: 0.24),
                               blurRadius: 18,
                               offset: const Offset(0, 6),
                             ),
@@ -1488,7 +1603,11 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            const Icon(Icons.call_end_rounded, size: 19, color: Colors.white),
+                            const Icon(
+                              Icons.call_end_rounded,
+                              size: 19,
+                              color: Colors.white,
+                            ),
                             const SizedBox(width: 8),
                             Text(
                               'End session',
@@ -1505,12 +1624,22 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                     ),
                   ),
                   const SizedBox(width: 6),
-                  _Control(
-                    icon: Icons.keyboard_alt_outlined,
-                    label: 'Type',
-                    tint: aur.inkMuted,
-                    onTap: _openTypedFallback,
-                  ),
+                  if (_phase == VoicePhase.speaking ||
+                      _phase == VoicePhase.interruptionCandidate ||
+                      _phase == VoicePhase.generatingResponse)
+                    _Control(
+                      icon: Icons.front_hand_rounded,
+                      label: 'Interrupt',
+                      tint: aur.brass,
+                      onTap: _interrupt,
+                    )
+                  else
+                    _Control(
+                      icon: Icons.keyboard_alt_outlined,
+                      label: 'Type',
+                      tint: aur.inkMuted,
+                      onTap: _openTypedFallback,
+                    ),
                 ],
               ),
             ),
@@ -1519,7 +1648,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
               child: Text(
                 _phase == VoicePhase.error
                     ? 'CHECK BACKEND · MIC RELEASED'
-                    : 'SARVAM STT + TTS  ·  ADAPTIVE BARGE-IN  ·  MIC RELEASED ON END',
+                    : 'SARVAM STT + TTS  ·  MIC OFF WHILE SPEAKING  ·  TAP INTERRUPT TO TALK',
                 style: AurType.label(
                   context,
                   size: 6.4,
@@ -1619,7 +1748,9 @@ class _InterruptPill extends StatelessWidget {
     final aur = context.aur;
     return Material(
       color: aur.brass.withValues(alpha: 0.12),
-      shape: StadiumBorder(side: BorderSide(color: aur.brass.withValues(alpha: 0.25))),
+      shape: StadiumBorder(
+        side: BorderSide(color: aur.brass.withValues(alpha: 0.25)),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,

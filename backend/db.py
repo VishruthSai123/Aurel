@@ -25,7 +25,10 @@ _pool: ConnectionPool | None = None
 # the database from the realtime TTS path without weakening enforcement.
 _QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _QUOTA_CACHE_SECONDS = 45.0
-_ENSURE_CACHE: dict[str, float] = {}
+# Cache the full user row, never just the id. Returning a partial record here
+# makes quota_status() raise KeyError("plan") and the API reports that as
+# "Database unavailable" even though Postgres is healthy.
+_ENSURE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _ENSURE_CACHE_SECONDS = 300.0
 
 
@@ -86,10 +89,13 @@ def ensure_user(
     display_name: str = "AUREL listener",
     email: str | None = None,
     auth_provider: str = "device",
+    *,
+    force: bool = False,
 ) -> dict[str, Any]:
     now = time.monotonic()
-    if now - _ENSURE_CACHE.get(user_id, 0.0) < _ENSURE_CACHE_SECONDS:
-        return {"id": user_id}
+    cached = _ENSURE_CACHE.get(user_id)
+    if not force and cached is not None and now - cached[0] < _ENSURE_CACHE_SECONDS:
+        return dict(cached[1])
     with connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
@@ -110,9 +116,24 @@ def ensure_user(
                 (user_id, display_name, email, auth_provider),
             )
             user = cur.fetchone()
+            if user is None:
+                # A write should always return its row. If it does not, read it
+                # back before falling back to a synthetic record so callers
+                # never receive a dict without the quota columns.
+                cur.execute("select * from aurel_users where id = %s", (user_id,))
+                user = cur.fetchone()
         conn.commit()
-    _ENSURE_CACHE[user_id] = time.monotonic()
-    return user
+    if user is None:
+        return {
+            "id": user_id,
+            "display_name": display_name,
+            "email": email,
+            "auth_provider": auth_provider,
+            "plan": "free",
+            "plan_expires_at": None,
+        }
+    _ENSURE_CACHE[user_id] = (time.monotonic(), user)
+    return dict(user)
 
 
 def close_stale_sessions(user_id: str) -> None:
@@ -315,7 +336,13 @@ def quota_status(user_id: str) -> dict[str, Any]:
             cur.execute("select * from aurel_users where id = %s", (user_id,))
             user = cur.fetchone()
             if user is None:
-                user = ensure_user(user_id)
+                # Bypass the ensure cache here: the row must really exist before
+                # start_session() inserts a foreign key that references it.
+                user = ensure_user(user_id, force=True)
+                cur.execute("select * from aurel_users where id = %s", (user_id,))
+                refreshed = cur.fetchone()
+                if refreshed is not None:
+                    user = refreshed
             cur.execute(
                 """
                 select
@@ -355,20 +382,19 @@ def quota_status(user_id: str) -> dict[str, Any]:
             )
             active = cur.fetchone()
 
-    plan = _effective_plan(user["plan"] or "free", user["plan_expires_at"])
+    plan_expires_at = user.get("plan_expires_at")
+    plan = _effective_plan(user.get("plan") or "free", plan_expires_at)
     limits = settings.limits_for(plan)
     voice_used = used["voice_seconds_used"] or 0
     text_used = used["text_messages_used"] or 0
     transcription_used = used["transcription_seconds_used"] or 0
     result = {
         "user_id": user_id,
-        "display_name": user["display_name"],
-        "email": user["email"],
-        "auth_provider": user["auth_provider"],
+        "display_name": user.get("display_name") or "AUREL listener",
+        "email": user.get("email"),
+        "auth_provider": user.get("auth_provider") or "device",
         "plan": plan,
-        "plan_expires_at": user["plan_expires_at"].isoformat()
-        if user["plan_expires_at"]
-        else None,
+        "plan_expires_at": plan_expires_at.isoformat() if plan_expires_at else None,
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
         "voice_seconds_used": voice_used,

@@ -65,7 +65,7 @@ class Settings:
     )
 
     translation_stt_stream_type = _env("TRANSLATION_STT_STREAM_TYPE", "balanced")
-    translation_stt_silence_ms = int(_env("TRANSLATION_STT_SILENCE_MS", "480"))
+    translation_stt_silence_ms = int(_env("TRANSLATION_STT_SILENCE_MS", "650"))
     translation_stt_vad_threshold = float(
         _env("TRANSLATION_STT_VAD_THRESHOLD", "0.35")
     )

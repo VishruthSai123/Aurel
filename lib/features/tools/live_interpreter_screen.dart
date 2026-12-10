@@ -95,6 +95,10 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   _Segment? _latestIncoming;
   _Segment? _latestOutgoing;
   final InterpreterSpeechLedger _speechLedger = InterpreterSpeechLedger();
+  final Map<String, int> _lastFinalIndex = <String, int>{};
+  final Map<String, int> _recentSegmentAt = <String, int>{};
+  String? _playingToken;
+  int _playbackTokenCounter = 0;
 
   final _codeController = TextEditingController();
   final _scrollController = ScrollController();
@@ -178,6 +182,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       _segments.clear();
       _segmentsById.clear();
       _speechLedger.clear();
+      _lastFinalIndex.clear();
+      _recentSegmentAt.clear();
       _latestIncoming = null;
       _latestOutgoing = null;
       _lastSeq = 0;
@@ -321,6 +327,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     _reconnectScheduled = false;
     _reconnectAttempts = 0;
     _lastSeq = 0;
+    _lastFinalIndex.clear();
+    _recentSegmentAt.clear();
     _setStage(
       session.mode == 'duo' && session.role == 'creator'
           ? _InterpreterStage.waiting
@@ -564,18 +572,10 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     }
     if (!_speechLedger.accept(segment.id, manual: manual)) return;
 
-    // A newer final replaces anything older that has not started yet. If an
-    // older clip is already playing, stop it so stale audio never follows a
-    // fresher translation.
-    if (InterpreterRouting.shouldInterruptForNewer(
-      playingSegmentId: _playingSegmentId,
-      nextSegmentId: segment.id,
-    )) {
-      _interruptSpeech();
-      // Keep capture paused through the hand-off, then let the worker gate it
-      // again for the fresh clip.
-      _setPlaybackGate(true);
-    }
+    // Never cut off a sentence that is already being spoken. A newer final
+    // replaces only the waiting slot; the current clip finishes cleanly and
+    // the freshest translation plays next. This is what keeps the delivered
+    // answer complete instead of restarting on every interim/final pair.
     _speechQueue.clear();
     _speechQueue.add(
       _SpeechJob(
@@ -602,7 +602,16 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         }
         // Pause capture for every playback route. Even on earbuds, holding the
         // microphone open while TTS continues can produce self-transcription.
+        // The agent also receives an explicit gate message, so the few frames
+        // that race the local mute are dropped server-side too.
         _setPlaybackGate(true);
+        final token = '${job.segmentId}#${++_playbackTokenCounter}';
+        _playingToken = token;
+        _sendControl({
+          'type': 'playback_started',
+          'segment_id': job.segmentId,
+          'token': token,
+        });
         try {
           final reply = await _api!.interpreterTts(
             text: job.text,
@@ -627,17 +636,27 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
             );
           }
         } finally {
+          if (_playingToken == token) {
+            _playingToken = null;
+            _sendControl({
+              'type': 'playback_finished',
+              'segment_id': job.segmentId,
+              'token': token,
+            });
+          }
           if (_playbackDone == null || _playbackDone!.isCompleted) {
             _playbackDone = null;
           }
           if (mounted) {
             setState(() => _playingSegmentId = null);
           }
-          _setPlaybackGate(false);
         }
       }
     } finally {
-      _speechWorker = false;
+      // Let the speaker tail decay before the microphone reopens.
+      if (_speechQueue.isEmpty && _audioEnabled && !_ending) {
+        await Future<void>.delayed(const Duration(milliseconds: 320));
+      }
       if (mounted) {
         setState(() {
           _playingSegmentId = null;
@@ -645,12 +664,21 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         });
       }
       _setPlaybackGate(false);
+      _speechWorker = false;
+      if (_speechQueue.isNotEmpty && mounted && _audioEnabled && !_ending) {
+        unawaited(_drainSpeech());
+      }
     }
   }
 
   void _interruptSpeech() {
     _speechEpoch++;
     _speechQueue.clear();
+    final token = _playingToken;
+    if (token != null) {
+      _playingToken = null;
+      _sendControl({'type': 'playback_finished', 'token': token});
+    }
     final completer = _playbackDone;
     if (completer != null && !completer.isCompleted) completer.complete();
     _playbackDone = null;
@@ -715,7 +743,10 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   }
 
   void _handleActivity(Map<String, dynamic> payload) {
-    _interruptSpeech();
+    // A new speaker does not cancel the clip already being spoken. Let the
+    // current translated sentence finish; newer finals replace only the
+    // pending queue. This removes the choppy start/stop behaviour that made
+    // the real response disappear.
     _speakerTimer?.cancel();
     final name = payload['speaker_name']?.toString();
     setState(() => _speakingName = name);
@@ -754,9 +785,33 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     final id = payload['segment_id']?.toString() ?? '';
     if (id.isEmpty) return;
     final role = payload['role']?.toString() == 'peer' ? 'peer' : 'self';
+    final index = (payload['segment_index'] as num?)?.toInt() ?? 0;
+    final speakerKey =
+        '${payload['speaker_identity'] ?? payload['speaker_name'] ?? role}';
+    if (index > 0) {
+      final previous = _lastFinalIndex[speakerKey];
+      if (previous != null && index <= previous) return;
+      _lastFinalIndex[speakerKey] = index;
+    }
+    final original = payload['original']?.toString() ?? '';
+    final target = payload['target_language']?.toString() ?? '';
+    final normalised = original
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\w\u0900-\u0dff]+'), ' ')
+        .trim();
+    final dedupeKey = '$role|$target|$normalised';
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (normalised.length >= 12) {
+      final previousAt = _recentSegmentAt[dedupeKey];
+      if (previousAt != null && nowMs - previousAt <= 3000) return;
+      _recentSegmentAt[dedupeKey] = nowMs;
+      if (_recentSegmentAt.length > 80) {
+        _recentSegmentAt.removeWhere((_, at) => nowMs - at > 15000);
+      }
+    }
     final segment = _Segment(
       id: id,
-      index: (payload['segment_index'] as num?)?.toInt() ?? 0,
+      index: index,
       seq: _lastSeq,
       role: role,
       speakerName:
@@ -764,7 +819,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
           (role == 'peer' ? 'Other person' : 'You'),
       sourceLanguage: payload['source_language']?.toString() ?? _myLanguage,
       targetLanguage: payload['target_language']?.toString(),
-      original: payload['original']?.toString() ?? '',
+      original: original,
       translation: payload['translation']?.toString() ?? '',
       partial: false,
       ambiguous: payload['ambiguous'] == true,
@@ -2044,8 +2099,11 @@ class _ShowReplyCard extends StatelessWidget {
               segment.translation,
               maxLines: 6,
               overflow: TextOverflow.ellipsis,
-              style: AurType.display(context, size: 27, height: 1.08)
-                  .copyWith(color: ink),
+              style: AurType.display(
+                context,
+                size: 27,
+                height: 1.08,
+              ).copyWith(color: ink),
             ),
           ],
         ),
