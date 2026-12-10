@@ -379,8 +379,11 @@ class AurelApiClient {
       final active = error.usage?['active_voice_session_id']?.toString() ?? '';
       if (error.code == 'session_active' && active.isNotEmpty) {
         // A previous app process may have crashed before /voice/end. Close the
-        // orphaned backend session and retry once.
-        await endVoiceSession(active);
+        // orphaned backend session and retry once. Keep this cleanup short so
+        // the live screen's startup deadline can still show a useful result.
+        await endVoiceSession(
+          active,
+        ).timeout(const Duration(seconds: 3), onTimeout: () => null);
         return _requestVoiceToken(language);
       }
       rethrow;

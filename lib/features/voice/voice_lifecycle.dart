@@ -268,7 +268,7 @@ class VoiceFailure {
 /// than [total], leaving a small teardown margin inside the hard deadline.
 class VoiceStartupBudget {
   const VoiceStartupBudget({
-    this.token = const Duration(seconds: 8),
+    this.token = const Duration(seconds: 12),
     this.room = const Duration(seconds: 22),
     this.agentJoin = const Duration(seconds: 15),
     this.audio = const Duration(seconds: 8),

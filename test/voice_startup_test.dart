@@ -6,7 +6,7 @@ void main() {
     test('stages fit inside the hard 45 second deadline', () {
       const budget = VoiceStartupBudget();
       expect(budget.fitsInsideTotal, isTrue);
-      expect(budget.token, const Duration(seconds: 8));
+      expect(budget.token, const Duration(seconds: 12));
       expect(budget.room, const Duration(seconds: 22));
       expect(budget.agentJoin, const Duration(seconds: 15));
       expect(budget.audio, const Duration(seconds: 8));
