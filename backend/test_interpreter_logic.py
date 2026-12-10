@@ -93,6 +93,12 @@ class SoloRoutingTests(unittest.TestCase):
         self.assertEqual((direction, target), ("inbound", "te-IN"))
         self.assertTrue(ambiguous)
 
+    def test_solo_play_only_receives_incoming_speech(self) -> None:
+        self.assertEqual(agent.solo_play_for("inbound", False), "receive")
+        self.assertEqual(agent.solo_play_for("outbound", False), "none")
+        self.assertEqual(agent.solo_play_for("inbound", True), "none")
+        self.assertEqual(agent.solo_play_for("outbound", True), "none")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,18 @@ def _normalise_language(value: str | None) -> str:
     return providers.normalize_language(value)
 
 
+def solo_play_for(direction: str, ambiguous: bool) -> str:
+    """Solo mode only plays incoming peer speech.
+
+    The AUREL user's own turn is display-only. Keeping the rule in one pure
+    function makes the protocol explicit and prevents a future routing change
+    from accidentally sending the user's reply to TTS.
+    """
+    if ambiguous or direction != "inbound":
+        return "none"
+    return "receive"
+
+
 def _language_from_script(
     text: str, candidates: set[str]
 ) -> str | None:
@@ -740,11 +752,11 @@ class InterpreterSession:
             )
             if direction == "inbound":
                 label = "Other person"
-                play = "none" if ambiguous else "receive"
+                play = solo_play_for(direction, ambiguous)
                 role = "peer"
             else:
                 label = runtime.name
-                play = "none" if ambiguous else "speaker"
+                play = solo_play_for(direction, ambiguous)
                 role = "self"
             destinations = [runtime.identity]
         else:

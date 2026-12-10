@@ -13,6 +13,7 @@ import '../../core/aurel_languages.dart';
 import '../../shared/widgets/aur_buttons.dart';
 import 'vision_controller.dart';
 import 'vision_models.dart';
+import 'vision_state.dart';
 
 class VisionScreen extends StatefulWidget {
   const VisionScreen({super.key});
@@ -27,7 +28,6 @@ class _VisionScreenState extends State<VisionScreen>
   late final AppController _app;
   bool _introSpoken = false;
 
-  Timer? _pressTimer;
   int? _pressPointer;
   Duration _pressDownAt = Duration.zero;
   bool _listeningFromPress = false;
@@ -41,6 +41,7 @@ class _VisionScreenState extends State<VisionScreen>
     _controller = VisionController(
       apiProvider: _app.apiForRequest,
       onUsage: _app.applyAurelUsage,
+      deviceService: _app.deviceService,
       defaultLanguage: AurelLanguages.code(_app.settings.language),
       onLanguageChanged: (language) {
         _app.updateSettings(_app.settings.copyWith(language: language));
@@ -56,7 +57,11 @@ class _VisionScreenState extends State<VisionScreen>
       await Future<void>.delayed(const Duration(milliseconds: 400));
       if (!mounted || _introSpoken || !_controller.started) return;
       _introSpoken = true;
-      await _controller.announceReady();
+      if (_controller.micBlocked) {
+        await _controller.announceMicrophoneNeeded();
+      } else {
+        await _controller.announceReady();
+      }
     });
   }
 
@@ -91,7 +96,9 @@ class _VisionScreenState extends State<VisionScreen>
           child: Container(
             decoration: BoxDecoration(
               color: aur.bg,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(26),
+              ),
               border: Border.all(color: aur.hairline),
             ),
             padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
@@ -170,43 +177,47 @@ class _VisionScreenState extends State<VisionScreen>
     _pressDownAt = event.timeStamp;
     _listeningFromPress = false;
     _pressStoppedSpeech = false;
-    if (_controller.speaking) {
+    final phase = _controller.phase;
+    final canStart =
+        phase == VisionPhase.idle ||
+        phase == VisionPhase.error ||
+        phase == VisionPhase.speaking;
+    if (!canStart || _controller.busy) return;
+    if (phase == VisionPhase.speaking) {
       _pressStoppedSpeech = true;
-      unawaited(_controller.stopSpeaking());
-      return;
     }
-    if (_controller.processing || _controller.busy) return;
     unawaited(HapticFeedback.selectionClick());
-    _pressTimer?.cancel();
-    _pressTimer = Timer(const Duration(milliseconds: 220), () {
-      if (!mounted || _pressPointer == null) return;
-      _listeningFromPress = true;
-      unawaited(_controller.startListening());
-    });
+    _listeningFromPress = true;
+    // startListening stops any current answer before arming the recorder, so
+    // a press during TTS both silences AUREL and starts the new capture.
+    unawaited(_controller.startListening());
   }
 
   void _onPressUp(PointerUpEvent event) {
     if (event.pointer != _pressPointer) return;
     _pressPointer = null;
-    _pressTimer?.cancel();
-    _pressTimer = null;
-    if (_pressStoppedSpeech) {
-      _pressStoppedSpeech = false;
-      return;
-    }
     if (_listeningFromPress) {
       _listeningFromPress = false;
       final held = event.timeStamp - _pressDownAt;
-      if (held < const Duration(milliseconds: 320)) {
-        // A tap is a scene request, even if event-loop jank let the hold
-        // timer fire before the release was delivered.
-        unawaited(_controller.cancelListening());
-        if (!_controller.processing && !_controller.busy) {
-          unawaited(_controller.scan());
-        }
+      if (held < const Duration(milliseconds: 500)) {
+        // A short tap is a scene request. Stop and remove the tiny recording
+        // before speaking the scene summary. A tap that only stopped AUREL's
+        // previous answer does not trigger a second question.
+        unawaited(
+          _controller.cancelListening().then((_) {
+            if (mounted &&
+                !_pressStoppedSpeech &&
+                !_controller.processing &&
+                !_controller.busy) {
+              unawaited(_controller.scan());
+            }
+          }),
+        );
+        _pressStoppedSpeech = false;
         return;
       }
       unawaited(_controller.finishListening());
+      _pressStoppedSpeech = false;
       return;
     }
     if (!_controller.processing && !_controller.busy) {
@@ -217,8 +228,6 @@ class _VisionScreenState extends State<VisionScreen>
   void _onPressCancel(PointerCancelEvent event) {
     if (event.pointer != _pressPointer) return;
     _pressPointer = null;
-    _pressTimer?.cancel();
-    _pressTimer = null;
     if (_listeningFromPress) {
       _listeningFromPress = false;
       unawaited(_controller.cancelListening());
@@ -228,7 +237,6 @@ class _VisionScreenState extends State<VisionScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _pressTimer?.cancel();
     _controller.removeListener(_refresh);
     _controller.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
@@ -249,17 +257,17 @@ class _VisionScreenState extends State<VisionScreen>
     final aur = context.aur;
     final scene = _controller.scene;
     final lastLog = _controller.log.isEmpty ? null : _controller.log.last;
-    final stateLine = _controller.speaking
-        ? 'SPEAKING'
-        : _controller.listening
-            ? 'LISTENING'
-            : _controller.processing
-                ? 'THINKING'
-                : _controller.busy
-                    ? 'READING'
-                    : _controller.cameraReady
-                        ? 'HOLD TO TALK'
-                        : 'STARTING CAMERA';
+    final stateLine = switch (_controller.phase) {
+      VisionPhase.idle =>
+        _controller.cameraReady ? 'HOLD TO TALK' : 'STARTING CAMERA',
+      VisionPhase.arming => 'ARMING MIC',
+      VisionPhase.listening => 'LISTENING',
+      VisionPhase.finalizing => 'STOPPING',
+      VisionPhase.transcribing => 'HEARING YOU',
+      VisionPhase.analyzing => _controller.busy ? 'READING' : 'THINKING',
+      VisionPhase.speaking => 'SPEAKING',
+      VisionPhase.error => 'TRY AGAIN',
+    };
 
     return Scaffold(
       backgroundColor: const Color(0xFF070707),
@@ -275,7 +283,8 @@ class _VisionScreenState extends State<VisionScreen>
               child: Semantics(
                 container: true,
                 explicitChildNodes: true,
-                label: 'Hold anywhere to speak. Release to send. '
+                label:
+                    'Hold anywhere to speak. Release to send. '
                     'Tap once for what is in front of you.',
                 child: Listener(
                   behavior: HitTestBehavior.opaque,
@@ -363,8 +372,8 @@ class _VisionScreenState extends State<VisionScreen>
                           _controller.settings.hindi
                               ? 'स्क्रीन पर कहीं भी दबाकर रखिए और पूछिए · छोड़िए और भेजिए · एक टैप में सामने क्या है · टॉर्च अपने आप'
                               : 'Hold anywhere and speak · release to send · '
-                                  'tap once for what’s in front of you · '
-                                  'torch is automatic',
+                                    'tap once for what’s in front of you · '
+                                    'torch is automatic',
                           textAlign: TextAlign.center,
                           style: AurType.label(
                             context,
@@ -429,8 +438,14 @@ class _Header extends StatelessWidget {
                     context,
                     size: 7.5,
                     letterSpacing: 1.4,
-                    color: state == 'LISTENING' || state == 'SPEAKING'
+                    color:
+                        state == 'LISTENING' ||
+                            state == 'SPEAKING' ||
+                            state == 'HEARING YOU' ||
+                            state == 'ARMING MIC'
                         ? const Color(0xFF83C9A2)
+                        : state == 'TRY AGAIN'
+                        ? const Color(0xFFE37C6B)
                         : const Color(0xFFA9A397),
                   ),
                 ),
@@ -482,10 +497,7 @@ class _HeaderButton extends StatelessWidget {
 }
 
 class _PreviewBadges extends StatelessWidget {
-  const _PreviewBadges({
-    required this.controller,
-    required this.scene,
-  });
+  const _PreviewBadges({required this.controller, required this.scene});
 
   final VisionController controller;
   final VisionScene? scene;
@@ -495,15 +507,14 @@ class _PreviewBadges extends StatelessWidget {
     final statusBadge = controller.speaking
         ? const _Badge(label: 'SPEAKING', icon: Icons.graphic_eq_rounded)
         : controller.listening
-            ? const _Badge(label: 'LISTENING', icon: Icons.mic_rounded)
-            : controller.processing
-                ? const _Badge(label: 'THINKING', icon: Icons.auto_awesome_rounded)
-                : controller.busy
-                    ? const _Badge(
-                        label: 'READING',
-                        icon: Icons.document_scanner_outlined,
-                      )
-                    : null;
+        ? const _Badge(label: 'LISTENING', icon: Icons.mic_rounded)
+        : controller.transcribing
+        ? const _Badge(label: 'HEARING', icon: Icons.hearing_rounded)
+        : controller.processing
+        ? const _Badge(label: 'THINKING', icon: Icons.auto_awesome_rounded)
+        : controller.busy
+        ? const _Badge(label: 'READING', icon: Icons.document_scanner_outlined)
+        : null;
     final badges = <Widget>[
       const _Badge(label: 'ON-DEVICE', icon: Icons.lock_outline_rounded),
       if (scene?.torch == true)
@@ -559,24 +570,34 @@ class _HoldOverlay extends StatelessWidget {
     final IconData icon;
     final String title;
     final String caption;
-    if (controller.speaking) {
+    if (controller.phase == VisionPhase.speaking) {
       icon = Icons.graphic_eq_rounded;
       title = 'AUREL is speaking';
-      caption = 'Tap anywhere to stop.';
-    } else if (controller.listening) {
+      caption = 'Press and hold to interrupt, or tap to stop.';
+    } else if (controller.phase == VisionPhase.arming) {
+      icon = Icons.mic_none_rounded;
+      title = 'Opening microphone';
+      caption = 'Keep holding. Speak as soon as the cue sounds.';
+    } else if (controller.phase == VisionPhase.listening) {
       icon = Icons.mic_rounded;
       title = 'Listening';
-      caption = controller.liveTranscript?.trim().isNotEmpty == true
-          ? controller.liveTranscript!.trim()
-          : 'Ask what’s in front of you, then release.';
-    } else if (controller.processing) {
-      icon = Icons.auto_awesome_rounded;
-      title = 'Thinking';
-      caption = 'Putting your answer together.';
-    } else if (controller.busy) {
-      icon = Icons.document_scanner_outlined;
-      title = 'Reading';
-      caption = 'Hold still for a moment.';
+      caption = 'Speak now. Release when you’re done.';
+    } else if (controller.phase == VisionPhase.finalizing) {
+      icon = Icons.mic_off_rounded;
+      title = 'Got it';
+      caption = 'Stopping the microphone.';
+    } else if (controller.phase == VisionPhase.transcribing) {
+      icon = Icons.hearing_rounded;
+      title = 'Hearing you';
+      caption = 'Turning your voice into a question.';
+    } else if (controller.phase == VisionPhase.analyzing) {
+      icon = controller.busy
+          ? Icons.document_scanner_outlined
+          : Icons.auto_awesome_rounded;
+      title = controller.busy ? 'Reading' : 'Thinking';
+      caption = controller.busy
+          ? 'Hold still for a moment.'
+          : 'Putting your answer together.';
     } else if (controller.micBlocked) {
       icon = Icons.mic_off_rounded;
       title = 'Microphone needed';
@@ -718,14 +739,8 @@ class _ErrorBanner extends StatelessWidget {
               style: const TextStyle(color: Color(0xFFE8E2D7), fontSize: 11),
             ),
           ),
-          TextButton(
-            onPressed: onRetry,
-            child: const Text('Retry'),
-          ),
-          TextButton(
-            onPressed: onSettings,
-            child: const Text('Settings'),
-          ),
+          TextButton(onPressed: onRetry, child: const Text('Retry')),
+          TextButton(onPressed: onSettings, child: const Text('Settings')),
         ],
       ),
     );
@@ -767,10 +782,7 @@ class _VisionSettingsSheet extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 18),
-                Text(
-                  'AUREL Eyes',
-                  style: AurType.display(context, size: 28),
-                ),
+                Text('AUREL Eyes', style: AurType.display(context, size: 28)),
                 const SizedBox(height: 8),
                 Text(
                   'Hold anywhere on the screen, ask what is in front of you, then '

@@ -126,10 +126,12 @@ class AurelDeviceService {
     }
   }
 
-  Future<bool> startVoiceNoteRecording() async {
+  Future<bool> startVoiceNoteRecording({bool fastStart = false}) async {
     if (!isNativeAndroid) return false;
     try {
-      final result = await _methods.invokeMethod<bool>('startRecording');
+      final result = await _methods.invokeMethod<bool>('startRecording', {
+        'fastStart': fastStart,
+      });
       return result ?? false;
     } on PlatformException {
       rethrow;

@@ -56,12 +56,25 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   bool _showTranscript = true;
   int _seconds = 0;
   int _recoveryAttempts = 0;
+  int _startEpoch = 0;
+  VoiceFailureKind _errorKind = VoiceFailureKind.unknown;
+
+  static const VoiceStartupBudget _startupBudget = VoiceStartupBudget();
 
   Timer? _timer;
   Timer? _candidateTimer;
   Timer? _candidateVerdictTimer;
   Timer? _recoveryTimer;
   Timer? _interruptWatchdog;
+  Timer? _startupWatchdog;
+  Timer? _agentJoinTimer;
+
+  bool get _agentReady {
+    final session = _session;
+    if (session == null) return false;
+    return session.agent.agentState != null ||
+        session.room.agentParticipants.isNotEmpty;
+  }
 
   VoicePhase get _phase => _lifecycle.phase;
 
@@ -87,6 +100,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     _candidateVerdictTimer?.cancel();
     _recoveryTimer?.cancel();
     _interruptWatchdog?.cancel();
+    _startupWatchdog?.cancel();
+    _agentJoinTimer?.cancel();
     _playbackSettle.dispose();
     final listener = _roomListener;
     _roomListener = null;
@@ -154,14 +169,32 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
   Future<void> _start({bool recovering = false}) async {
     if (!mounted || _ending || _starting) return;
     _starting = true;
+    final epoch = ++_startEpoch;
+    _startupWatchdog?.cancel();
+    _startupWatchdog = Timer(_startupBudget.total, () {
+      if (!mounted || epoch != _startEpoch) return;
+      if (_phase == VoicePhase.connecting || _phase == VoicePhase.recovering) {
+        _fail(
+          'The live session did not open within '
+          '${_startupBudget.total.inSeconds} seconds. Check the backend and '
+          'network, then retry.',
+          kind: VoiceFailureKind.timedOut,
+        );
+      }
+    });
     try {
-      await _startInner(recovering: recovering);
+      await _startInner(recovering: recovering, epoch: epoch);
     } finally {
-      _starting = false;
+      if (epoch == _startEpoch) {
+        _starting = false;
+      }
     }
   }
 
-  Future<void> _startInner({required bool recovering}) async {
+  Future<void> _startInner({
+    required bool recovering,
+    required int epoch,
+  }) async {
     if (!mounted || _ending) return;
     if (recovering) {
       _lifecycle.beginRecovery('Reconnecting the live audio session');
@@ -171,12 +204,14 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       _recoveryAttempts = 0;
       _languageNotice = '';
       _error = '';
+      _errorKind = VoiceFailureKind.unknown;
       _lifecycle.start();
     }
     _playbackSettle.cancel();
     _candidateTimer?.cancel();
     _candidateVerdictTimer?.cancel();
     _recoveryTimer?.cancel();
+    _agentJoinTimer?.cancel();
 
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -187,14 +222,21 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     });
 
     final mic = await _ensureAudioPermissions();
-    if (!mounted) return;
+    if (!mounted || epoch != _startEpoch) return;
     if (!mic) {
-      _fail('Microphone access is required for a live conversation. '
-          'Allow it in Settings and retry.');
+      _fail(
+        'Microphone access is required for a live conversation. '
+        'Allow it in Settings and retry.',
+        kind: VoiceFailureKind.microphoneDenied,
+      );
       return;
     }
     if (await _app.deviceService.isCallActive()) {
-      _fail('A phone call is active. End the call before starting a live conversation.');
+      if (!mounted || epoch != _startEpoch) return;
+      _fail(
+        'A phone call is active. End the call before starting a live conversation.',
+        kind: VoiceFailureKind.audioRoute,
+      );
       return;
     }
 
@@ -204,16 +246,38 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     // diagnostics plugin first can block that hand-off, so leave it alone.
 
     await _disposeSession(endRemote: true);
-    if (!mounted || _ending) return;
+    if (!mounted || _ending || epoch != _startEpoch) return;
 
     final requestedLanguage = AurelLanguages.code(_app.settings.language);
     _conversationLanguage = requestedLanguage;
+    final startup = Stopwatch()..start();
+    var stage = VoiceStartStage.token;
+    lk.Session? session;
 
     try {
-      final api = await _app.apiForRequest();
-      _api = api;
+      debugPrint('[aurel.voice] start attempt=$epoch stage=token');
+      final token = await (() async {
+        final api = await _app.apiForRequest();
+        _api = api;
+        return api.fetchVoiceToken(language: requestedLanguage);
+      })().timeout(_startupBudget.token);
       _lastSessionError = null;
-      VoiceToken? fetchedToken;
+      if (!mounted || _ending || epoch != _startEpoch) return;
+      if (token.usage != null) _app.applyAurelUsage(token.usage!);
+      _sessionId = token.sessionId;
+      _roomName = token.room;
+      final effective = AurelLanguages.supportsCode(token.language)
+          ? token.language
+          : requestedLanguage;
+      _conversationLanguage = effective;
+      _languageNotice = effective == requestedLanguage
+          ? ''
+          : 'Live voice is using ${AurelLanguages.name(effective)}.';
+      debugPrint(
+        '[aurel.voice] start token ok in ${startup.elapsedMilliseconds}ms',
+      );
+
+      stage = VoiceStartStage.room;
       final room = lk.Room(
         roomOptions: const lk.RoomOptions(
           defaultAudioCaptureOptions: lk.AudioCaptureOptions(
@@ -226,20 +290,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
           ),
         ),
       );
-      final session = lk.Session.fromConfigurableTokenSource(
+      final created = lk.Session.fromConfigurableTokenSource(
         lk.CustomTokenSource((options) async {
-          final token = fetchedToken ??=
-              await api.fetchVoiceToken(language: requestedLanguage);
-          if (token.usage != null) _app.applyAurelUsage(token.usage!);
-          _sessionId = token.sessionId;
-          _roomName = token.room;
-          final effective = AurelLanguages.supportsCode(token.language)
-              ? token.language
-              : requestedLanguage;
-          _conversationLanguage = effective;
-          _languageNotice = effective == requestedLanguage
-              ? ''
-              : 'Live voice is using ${AurelLanguages.name(effective)}.';
           return lk.TokenSourceResponse(
             serverUrl: token.url,
             participantToken: token.token,
@@ -250,32 +302,94 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
         options: lk.SessionOptions(
           room: room,
           preConnectAudio: false,
-          agentConnectTimeout: const Duration(seconds: 60),
+          agentConnectTimeout: const Duration(seconds: 15),
         ),
       );
-      _session = session;
-      session.addListener(_onSessionChanged);
-      await session.start();
-      await session.room.startAudio();
-      if (!mounted || _ending) return;
-      _bindRoom(session.room);
-      await _applyMicState();
+      session = created;
+      _session = created;
+      created.addListener(_onSessionChanged);
+      debugPrint('[aurel.voice] start attempt=$epoch stage=room');
+      await created.start().timeout(_startupBudget.room);
+      if (!mounted || _ending || epoch != _startEpoch) {
+        await _closeLocalSession(created);
+        return;
+      }
+      debugPrint(
+        '[aurel.voice] start room ok in ${startup.elapsedMilliseconds}ms',
+      );
+
+      stage = VoiceStartStage.audio;
+      _agentJoinTimer?.cancel();
+      if (!_agentReady) {
+        _agentJoinTimer = Timer(_startupBudget.agentJoin, () {
+          if (!mounted || epoch != _startEpoch || _ending) return;
+          if (!_agentReady &&
+              (_phase == VoicePhase.connecting ||
+                  _phase == VoicePhase.recovering)) {
+            _fail(
+              'The room opened, but the AUREL voice agent did not join. '
+              'Start the backend agent and retry.',
+              kind: VoiceFailureKind.agentUnavailable,
+            );
+          }
+        });
+      }
+      await created.room.startAudio().timeout(_startupBudget.audio);
+      if (!mounted || _ending || epoch != _startEpoch) {
+        await _closeLocalSession(created);
+        return;
+      }
+      _bindRoom(created.room);
+      await _applyMicState(failFast: true);
+      if (!mounted || _ending || epoch != _startEpoch) {
+        await _closeLocalSession(created);
+        return;
+      }
+      debugPrint(
+        '[aurel.voice] start audio ok in ${startup.elapsedMilliseconds}ms '
+        'agentReady=$_agentReady',
+      );
       _onSessionChanged();
     } catch (error) {
-      await _disposeSession(endRemote: true);
-      if (!mounted || _ending) return;
+      if (!mounted || _ending || epoch != _startEpoch) {
+        if (session != null) await _closeLocalSession(session);
+        return;
+      }
+      final roomConnected =
+          session?.room.connectionState == lk.ConnectionState.connected;
+      final agentJoined = _agentReady;
+      final failure = classifyVoiceStartFailure(
+        stage: stage,
+        timedOut: error is TimeoutException,
+        roomConnected: roomConnected,
+        agentJoined: agentJoined,
+        apiCode: error is AurelApiException ? error.code : null,
+        apiMessage: error is AurelApiException ? error.message : null,
+      );
+      debugPrint(
+        '[aurel.voice] start failed stage=${stage.name} '
+        'in ${startup.elapsedMilliseconds}ms kind=${failure.kind.name}',
+      );
       if (recovering && _recoveryAttempts < 3) {
+        await _disposeSession(endRemote: true);
+        if (!mounted || _ending || epoch != _startEpoch) return;
         _lifecycle.beginRecovery('Retrying the live audio session');
         _ensureRecoveryTimer();
         return;
       }
-      _fail(
-        error is AurelApiException
-            ? error.message
-            : 'Could not reach the voice backend at ${_app.apiBaseUrl}. '
-                'Check that the backend is running and the phone can reach it.',
-      );
+      // Surface the typed error immediately. _fail also starts teardown in the
+      // background, so a slow /voice/end call cannot hold the spinner open.
+      _fail(failure.message, kind: failure.kind);
     }
+  }
+
+  Future<void> _closeLocalSession(lk.Session session) async {
+    try {
+      session.removeListener(_onSessionChanged);
+    } catch (_) {}
+    try {
+      await session.end().timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   void _bindRoom(lk.Room room) {
@@ -445,6 +559,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       setState(() {});
       return;
     }
+    _agentJoinTimer?.cancel();
 
     if (_manualInterruptPending) {
       if (agentState == lk.AgentState.speaking) {
@@ -481,6 +596,10 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
         _lifecycle.playbackSettled();
         unawaited(_restoreAgentPlayback());
       });
+    }
+    if (_phase != VoicePhase.connecting && _phase != VoicePhase.recovering) {
+      _startupWatchdog?.cancel();
+      _agentJoinTimer?.cancel();
     }
     setState(() {});
   }
@@ -539,10 +658,19 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       return;
     }
     if (_recoveryInFlight) return;
+    if (_starting) {
+      // Another start owns the state machine. Try again after its own
+      // watchdog or failure path has had time to settle.
+      _ensureRecoveryTimer();
+      return;
+    }
     _recoveryAttempts += 1;
     if (_recoveryAttempts > 3) {
-      _fail('The live session could not reconnect after three attempts. '
-          'Check your network and retry.');
+      _fail(
+        'The live session could not reconnect after three attempts. '
+        'Check your network and retry.',
+        kind: VoiceFailureKind.timedOut,
+      );
       return;
     }
     _recoveryInFlight = true;
@@ -565,6 +693,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
 
   Future<void> _disposeSessionInner({required bool endRemote}) async {
     _tearingDown = true;
+    _agentJoinTimer?.cancel();
+    _agentJoinTimer = null;
     // Capture identity and credentials before any await so a fast retry cannot
     // cause the old teardown to end the new backend session.
     final session = _session;
@@ -600,20 +730,29 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     }
   }
 
-  void _fail(String message) {
+  void _fail(
+    String message, {
+    VoiceFailureKind kind = VoiceFailureKind.unknown,
+  }) {
+    _startEpoch++;
+    _starting = false;
+    _recoveryInFlight = false;
     _timer?.cancel();
     _recoveryTimer?.cancel();
     _candidateTimer?.cancel();
     _candidateVerdictTimer?.cancel();
     _interruptWatchdog?.cancel();
+    _startupWatchdog?.cancel();
+    _agentJoinTimer?.cancel();
     _manualInterruptPending = false;
     _playbackSettle.cancel();
+    _errorKind = kind;
     _lifecycle.fail(message);
     if (mounted) setState(() => _error = message);
     unawaited(_disposeSession(endRemote: true));
   }
 
-  Future<void> _applyMicState() async {
+  Future<void> _applyMicState({bool failFast = false}) async {
     final session = _session;
     if (session == null) return;
     final room = session.room;
@@ -625,6 +764,9 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
       debugPrint('[aurel.voice] microphone enabled=${!_muted}');
     } catch (error) {
       debugPrint('[aurel.voice] could not set microphone state: $error');
+      if (failFast) {
+        throw StateError('The microphone could not be enabled.');
+      }
       if (!mounted) return;
       setState(() {
         _muted = false;
@@ -917,6 +1059,8 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
     _candidateVerdictTimer?.cancel();
     _recoveryTimer?.cancel();
     _interruptWatchdog?.cancel();
+    _startupWatchdog?.cancel();
+    _agentJoinTimer?.cancel();
     _lifecycle.end();
     await _disposeSession(endRemote: true);
     if (!mounted) return;
@@ -1190,7 +1334,7 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                     const SizedBox(height: 12),
                     if (_phase == VoicePhase.error) ...[
                       AurChip(
-                        label: 'CONNECTION FAILED',
+                        label: _errorKind.label,
                         color: aur.danger,
                         leadingDot: true,
                       ),
@@ -1215,8 +1359,10 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                         style: AurType.monoStyle(context, size: 8, color: aur.inkFaint),
                       ),
                       const SizedBox(height: 12),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 8,
+                        runSpacing: 8,
                         children: [
                           AurButton(
                             label: 'Retry',
@@ -1224,7 +1370,12 @@ class _LiveVoiceSessionScreenState extends State<LiveVoiceSessionScreen>
                             onTap: _start,
                             small: true,
                           ),
-                          const SizedBox(width: 8),
+                          AurButton(
+                            label: 'Diagnostics',
+                            style: AurButtonStyle.secondary,
+                            onTap: () => context.push('/device/diagnostics'),
+                            small: true,
+                          ),
                           AurButton(
                             label: 'Demo instead',
                             style: AurButtonStyle.secondary,

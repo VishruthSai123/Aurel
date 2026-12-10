@@ -18,6 +18,7 @@ import '../../core/tts_service.dart';
 import '../../shared/widgets/aur_background.dart';
 import '../../shared/widgets/aur_buttons.dart';
 import '../../shared/widgets/aur_common.dart';
+import 'interpreter_routing.dart';
 
 const _dataTopic = 'aurel.translate';
 const _controlTopic = 'aurel.translate.control';
@@ -91,6 +92,9 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   String _code = '';
   String? _playingSegmentId;
   String? _speakingName;
+  _Segment? _latestIncoming;
+  _Segment? _latestOutgoing;
+  final InterpreterSpeechLedger _speechLedger = InterpreterSpeechLedger();
 
   final _codeController = TextEditingController();
   final _scrollController = ScrollController();
@@ -117,7 +121,10 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _app = context.read<AppController>();
-    _audioEnabled = _app.hasDevice;
+    // Incoming speech is the primary channel. Android routes it to connected
+    // earbuds when present and falls back to the phone speaker otherwise; the
+    // audio toggle remains available to silence it explicitly.
+    _audioEnabled = true;
     _ttsCompleteSub = _tts.onPlayerComplete.listen((_) {
       final completer = _playbackDone;
       if (completer != null && !completer.isCompleted) completer.complete();
@@ -170,6 +177,9 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       _lastWarning = '';
       _segments.clear();
       _segmentsById.clear();
+      _speechLedger.clear();
+      _latestIncoming = null;
+      _latestOutgoing = null;
       _lastSeq = 0;
       _agentReady = false;
       _peerConnected = false;
@@ -181,6 +191,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
           microphone.isGranted ||
           (await Permission.microphone.request()).isGranted;
       if (!granted) {
+        _starting = false;
         _fail('Microphone access is required for live interpretation.');
         return false;
       }
@@ -192,6 +203,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         } catch (_) {}
       }
       if (await _app.deviceService.isCallActive()) {
+        _starting = false;
         _fail(
           'A phone call is active. End it before starting the interpreter.',
         );
@@ -199,6 +211,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       }
       return true;
     } catch (error) {
+      _starting = false;
       _fail('Could not prepare the microphone and audio route.');
       return false;
     }
@@ -208,12 +221,14 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     if (!await _prepareSession()) return;
     try {
       final api = await _app.apiForRequest();
-      final session = await api.createTranslationSession(
-        mode: 'solo',
-        myLanguage: _myLanguage,
-        peerLanguage: _peerLanguage,
-        displayName: _app.accountName,
-      );
+      final session = await api
+          .createTranslationSession(
+            mode: 'solo',
+            myLanguage: _myLanguage,
+            peerLanguage: _peerLanguage,
+            displayName: _app.accountName,
+          )
+          .timeout(const Duration(seconds: 20));
       if (!mounted) {
         unawaited(api.endTranslationSession(session.sessionId));
         return;
@@ -235,12 +250,14 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     if (!await _prepareSession()) return;
     try {
       final api = await _app.apiForRequest();
-      final session = await api.createTranslationSession(
-        mode: 'duo',
-        myLanguage: _myLanguage,
-        peerLanguage: _peerLanguage,
-        displayName: _app.accountName,
-      );
+      final session = await api
+          .createTranslationSession(
+            mode: 'duo',
+            myLanguage: _myLanguage,
+            peerLanguage: _peerLanguage,
+            displayName: _app.accountName,
+          )
+          .timeout(const Duration(seconds: 20));
       if (!mounted) {
         unawaited(api.endTranslationSession(session.sessionId));
         return;
@@ -267,11 +284,13 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     if (!await _prepareSession()) return;
     try {
       final api = await _app.apiForRequest();
-      final session = await api.joinTranslationSession(
-        code: code,
-        myLanguage: _myLanguage,
-        displayName: _app.accountName,
-      );
+      final session = await api
+          .joinTranslationSession(
+            code: code,
+            myLanguage: _myLanguage,
+            displayName: _app.accountName,
+          )
+          .timeout(const Duration(seconds: 20));
       if (!mounted) {
         unawaited(api.endTranslationSession(session.sessionId));
         return;
@@ -423,10 +442,12 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       _lastWarning = 'Reconnecting to the interpreter…';
     });
     try {
-      final refreshed = await api.refreshTranslationSession(
-        sessionId: current.sessionId,
-        displayName: _app.accountName,
-      );
+      final refreshed = await api
+          .refreshTranslationSession(
+            sessionId: current.sessionId,
+            displayName: _app.accountName,
+          )
+          .timeout(const Duration(seconds: 15));
       if (refreshed.usage != null) _app.applyAurelUsage(refreshed.usage!);
       await _connectSession(refreshed, api);
     } catch (error) {
@@ -502,11 +523,18 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     setState(() => _audioEnabled = !_audioEnabled);
     if (!_audioEnabled) {
       _interruptSpeech();
-    } else if (_segments.isNotEmpty) {
-      final latest = _segments.last;
-      if (!latest.partial && latest.play != 'none' && !latest.ambiguous) {
-        _queueSpeech(latest);
-      }
+      return;
+    }
+    final incoming = _latestIncoming;
+    if (incoming == null) return;
+    if (InterpreterRouting.shouldSpeak(
+      solo: _solo,
+      role: incoming.role,
+      play: incoming.play,
+      partial: incoming.partial,
+      ambiguous: incoming.ambiguous,
+    )) {
+      _queueSpeech(incoming, manual: true);
     }
   }
 
@@ -516,8 +544,17 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
     unawaited(_applyMicState());
   }
 
-  void _queueSpeech(_Segment segment) {
+  void _queueSpeech(_Segment segment, {bool manual = false}) {
     if (!_audioEnabled || _ending) return;
+    if (!InterpreterRouting.shouldSpeak(
+      solo: _solo,
+      role: segment.role,
+      play: segment.play,
+      partial: segment.partial,
+      ambiguous: segment.ambiguous,
+    )) {
+      return;
+    }
     final text = segment.translation.trim();
     if (text.isEmpty) return;
     if (_segmentsById[segment.id]?.translation.trim() != text) return;
@@ -525,7 +562,21 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         _speechQueue.any((job) => job.segmentId == segment.id)) {
       return;
     }
-    if (_speechQueue.length >= 4) _speechQueue.removeAt(0);
+    if (!_speechLedger.accept(segment.id, manual: manual)) return;
+
+    // A newer final replaces anything older that has not started yet. If an
+    // older clip is already playing, stop it so stale audio never follows a
+    // fresher translation.
+    if (InterpreterRouting.shouldInterruptForNewer(
+      playingSegmentId: _playingSegmentId,
+      nextSegmentId: segment.id,
+    )) {
+      _interruptSpeech();
+      // Keep capture paused through the hand-off, then let the worker gate it
+      // again for the fresh clip.
+      _setPlaybackGate(true);
+    }
+    _speechQueue.clear();
     _speechQueue.add(
       _SpeechJob(
         segmentId: segment.id,
@@ -549,8 +600,9 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
         if (mounted) {
           setState(() => _playingSegmentId = job.segmentId);
         }
-        final gate = !_app.hasDevice;
-        if (gate) _setPlaybackGate(true);
+        // Pause capture for every playback route. Even on earbuds, holding the
+        // microphone open while TTS continues can produce self-transcription.
+        _setPlaybackGate(true);
         try {
           final reply = await _api!.interpreterTts(
             text: job.text,
@@ -581,7 +633,7 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
           if (mounted) {
             setState(() => _playingSegmentId = null);
           }
-          if (gate) _setPlaybackGate(false);
+          _setPlaybackGate(false);
         }
       }
     } finally {
@@ -691,6 +743,10 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       translation: '',
       partial: true,
     );
+    if (_solo && role == 'peer') {
+      _latestOutgoing = null;
+      _latestIncoming = null;
+    }
     _upsertSegment(segment, replaceFinal: false);
   }
 
@@ -714,11 +770,27 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
       ambiguous: payload['ambiguous'] == true,
       play: payload['play']?.toString() ?? 'none',
     );
-    _upsertSegment(segment, replaceFinal: true);
-    if (role == 'peer' && segment.play != 'none' && !segment.ambiguous) {
-      _queueSpeech(segment);
+    if (InterpreterRouting.isIncomingSegment(role: role)) {
+      _latestOutgoing = null;
+      _latestIncoming = segment;
     }
-    if (role == 'self' && segment.play == 'speaker' && !segment.ambiguous) {
+    if (InterpreterRouting.shouldShowReply(
+      solo: _solo,
+      role: role,
+      partial: segment.partial,
+      ambiguous: segment.ambiguous,
+      translation: segment.translation,
+    )) {
+      _latestOutgoing = segment;
+    }
+    _upsertSegment(segment, replaceFinal: true);
+    if (InterpreterRouting.shouldSpeak(
+      solo: _solo,
+      role: role,
+      play: segment.play,
+      partial: segment.partial,
+      ambiguous: segment.ambiguous,
+    )) {
       _queueSpeech(segment);
     }
   }
@@ -748,6 +820,8 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
   void _handlePeerLeft(Map<String, dynamic> payload) {
     _peerName = null;
     _peerConnected = false;
+    _latestIncoming = null;
+    _latestOutgoing = null;
     _interruptSpeech();
     if (!_solo) {
       _setStage(_InterpreterStage.waiting);
@@ -1597,6 +1671,55 @@ class _LiveInterpreterScreenState extends State<LiveInterpreterScreen>
               ),
             ),
           ),
+        if (_solo && _latestOutgoing != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: _ShowReplyCard(
+              segment: _latestOutgoing!,
+              language: _languageFor(
+                _latestOutgoing!.targetLanguage ?? _peerLanguage,
+              ).name,
+              onClear: () => setState(() => _latestOutgoing = null),
+            ),
+          ),
+        if (_playingSegmentId != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Material(
+              color: aur.brass.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(14),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () {
+                  _interruptSpeech();
+                  unawaited(_applyMicState());
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.mic_rounded, size: 17, color: aur.brassText),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          'AUREL is speaking · tap to cut in and speak',
+                          style: AurType.sansStyle(
+                            context,
+                            size: 11.5,
+                            weight: FontWeight.w500,
+                            color: aur.brassText,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         Expanded(
           child: _segments.isEmpty
               ? _buildEmptyConversation(context)
@@ -1842,6 +1965,94 @@ class _SpeechJob {
 // ---------------------------------------------------------------------------
 // Widgets
 // ---------------------------------------------------------------------------
+
+class _ShowReplyCard extends StatelessWidget {
+  const _ShowReplyCard({
+    required this.segment,
+    required this.language,
+    required this.onClear,
+  });
+
+  final _Segment segment;
+  final String language;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    const ink = Color(0xFF13110D);
+    final label = 'Show this to them. $language. ${segment.translation}';
+    return Semantics(
+      liveRegion: true,
+      label: label,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(18, 14, 12, 18),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF3EFE6),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(
+            color: context.aur.brass.withValues(alpha: 0.55),
+            width: 1.2,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.22),
+              blurRadius: 24,
+              offset: const Offset(0, 10),
+            ),
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.chat_bubble_outline_rounded,
+                  size: 16,
+                  color: Color(0xFF6A5526),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    'SHOW THIS TO THEM · ${language.toUpperCase()}',
+                    style: const TextStyle(
+                      color: Color(0xFF6A5526),
+                      fontSize: 9,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1.2,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: onClear,
+                  tooltip: 'Clear translated reply',
+                  constraints: const BoxConstraints.tightFor(
+                    width: 44,
+                    height: 44,
+                  ),
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    size: 19,
+                    color: Color(0xFF6A5526),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              segment.translation,
+              maxLines: 6,
+              overflow: TextOverflow.ellipsis,
+              style: AurType.display(context, size: 27, height: 1.08)
+                  .copyWith(color: ink),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 class _LiveTopBar extends StatelessWidget {
   const _LiveTopBar({

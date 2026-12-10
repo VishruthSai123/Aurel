@@ -7,8 +7,10 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/aurel_api_client.dart';
+import '../../core/aurel_device_service.dart';
 import '../../core/tts_service.dart';
 import 'vision_models.dart';
+import 'vision_state.dart';
 
 /// Blind-first AUREL Eyes controller.
 ///
@@ -19,17 +21,27 @@ class VisionController extends ChangeNotifier {
   VisionController({
     Future<AurelApiClient> Function()? apiProvider,
     void Function(AurelUsage usage)? onUsage,
+    AurelDeviceService? deviceService,
     this.defaultLanguage = 'en-IN',
     void Function(String language)? onLanguageChanged,
-  })  : _apiProvider = apiProvider,
-        _onUsage = onUsage,
-        _onLanguageChanged = onLanguageChanged;
+  }) : _apiProvider = apiProvider,
+       _onUsage = onUsage,
+       _device = deviceService,
+       _onLanguageChanged = onLanguageChanged {
+    _state = VisionStateMachine(
+      onTransition: (from, to, reason) {
+        debugPrint('[aurel.eyes] ${from.name} -> ${to.name} ($reason)');
+        _safeNotify();
+      },
+    );
+  }
 
   static const _methods = MethodChannel('ai.aurel.vision/methods');
   static const _events = EventChannel('ai.aurel.vision/events');
 
   final Future<AurelApiClient> Function()? _apiProvider;
   final void Function(AurelUsage usage)? _onUsage;
+  final AurelDeviceService? _device;
   final void Function(String language)? _onLanguageChanged;
   final String defaultLanguage;
   final TtsService _tts = TtsService();
@@ -44,8 +56,6 @@ class VisionController extends ChangeNotifier {
   String? voiceError;
   String? liveTranscript;
   bool micBlocked = false;
-  bool listening = false;
-  bool speaking = false;
   bool busy = false;
   bool started = false;
   bool cameraReady = false;
@@ -55,24 +65,30 @@ class VisionController extends ChangeNotifier {
 
   bool _disposed = false;
   bool _settingsLoaded = false;
-  bool _processing = false;
   bool _remoteSpeech = false;
-  bool _finishRequested = false;
+  bool _holding = false;
+  bool _recordingActive = false;
+  bool _micGranted = false;
   int _speechGeneration = 0;
   int _listenEpoch = 0;
   int _lastSceneUiAt = 0;
-  Completer<String?>? _pendingTranscript;
+  VisionScene? _answerScene;
+  late final VisionStateMachine _state;
   StreamSubscription<dynamic>? _eventsSub;
   Timer? _pollTimer;
   Timer? _speechWatchdog;
-  Timer? _finishWatchdog;
 
   bool get isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-  bool get processing => _processing;
+  VisionPhase get phase => _state.phase;
+  bool get listening => phase == VisionPhase.listening;
+  bool get transcribing => phase == VisionPhase.transcribing;
+  bool get speaking => phase == VisionPhase.speaking;
+  bool get processing => phase == VisionPhase.analyzing;
   bool get torchOn => scene?.torch == true;
   String get lightLevel => scene?.light ?? 'unknown';
   bool get hindi => settings.hindi;
+  VisionScene? get answerScene => _answerScene;
 
   void initialize() {
     _loadSettings();
@@ -82,12 +98,12 @@ class VisionController extends ChangeNotifier {
       return;
     }
     _eventsSub ??= _events.receiveBroadcastStream().listen(
-          _onEvent,
-          onError: (Object event) {
-            error = 'Vision channel error: $event';
-            _safeNotify();
-          },
-        );
+      _onEvent,
+      onError: (Object event) {
+        error = 'Vision channel error: $event';
+        _safeNotify();
+      },
+    );
   }
 
   Future<void> _loadSettings() async {
@@ -134,20 +150,25 @@ class VisionController extends ChangeNotifier {
 
   Future<bool> _ensureMicrophonePermission() async {
     if (!isAndroid) return false;
+    if (_micGranted) return true;
     try {
       var status = await Permission.microphone.status;
       if (!status.isGranted) {
         status = await Permission.microphone.request();
       }
       if (!status.isGranted) {
+        _micGranted = false;
         micBlocked = true;
-        voiceError = 'Microphone permission is required for hold-to-talk. '
+        voiceError =
+            'Microphone permission is required for hold-to-talk. '
             'Allow it in Android Settings.';
         return false;
       }
+      _micGranted = true;
       micBlocked = false;
       return true;
     } catch (e) {
+      _micGranted = false;
       micBlocked = true;
       voiceError = 'Could not request microphone permission: $e';
       return false;
@@ -158,16 +179,31 @@ class VisionController extends ChangeNotifier {
     initialize();
     if (!_settingsLoaded) await _loadSettings();
     if (!isAndroid) return;
-    if (!await ensureCameraPermission()) return;
+    if (!await ensureCameraPermission()) {
+      _state.fail('camera permission denied');
+      await _speakError(
+        error ??
+            'Camera permission is required. Allow it in Android Settings, then '
+                'hold the screen again.',
+      );
+      return;
+    }
     final micReady = await _ensureMicrophonePermission();
+    _micGranted = micReady;
     try {
       await _methods.invokeMethod<bool>('start');
       started = true;
       error = null;
       voiceError = micReady ? null : voiceError;
-      await _methods.invokeMethod('setLanguage', {'language': settings.language});
+      await _methods.invokeMethod('setLanguage', {
+        'language': settings.language,
+      });
       _pollTimer?.cancel();
-      _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) => _poll());
+      _pollTimer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => _poll(),
+      );
+      _state.finish();
       _safeNotify();
     } on MissingPluginException {
       error = 'The AUREL Eyes native engine is not installed in this build.';
@@ -179,7 +215,7 @@ class VisionController extends ChangeNotifier {
   }
 
   Future<void> stop() async {
-    _cancelListening();
+    await _cancelListening();
     _pollTimer?.cancel();
     _pollTimer = null;
     _speechWatchdog?.cancel();
@@ -190,20 +226,21 @@ class VisionController extends ChangeNotifier {
       await _methods.invokeMethod('stop');
     } catch (_) {}
     started = false;
-    listening = false;
-    speaking = false;
+    busy = false;
+    _state.finish();
     cameraReady = false;
     detectorReady = false;
     _safeNotify();
   }
 
   Future<void> pauseForBackground() async {
-    _cancelListening();
+    await _cancelListening();
     await stopSpeaking();
+    _state.finish();
   }
 
   Future<void> resumeFromBackground() async {
-    // Nothing to resume: listening starts only while the user holds.
+    _state.finish();
   }
 
   Future<void> _poll() async {
@@ -262,44 +299,6 @@ class VisionController extends ChangeNotifier {
       case 'ocr':
         lastOcr = VisionOcrResult.fromJson(event);
         break;
-      case 'listening':
-        final active = event['active'] as bool? ?? false;
-        if (active) {
-          listening = true;
-        } else if (_pendingTranscript == null) {
-          listening = false;
-        }
-        break;
-      case 'transcript':
-        final text = (event['text'] as String? ?? '').trim();
-        final isFinal = event['final'] == true;
-        if (text.isEmpty) break;
-        liveTranscript = text;
-        if (!isFinal) break;
-        final pending = _pendingTranscript;
-        if (pending != null) {
-          _finishWatchdog?.cancel();
-          _finishWatchdog = null;
-          _pendingTranscript = null;
-          listening = false;
-          if (!pending.isCompleted) pending.complete(text);
-        }
-        break;
-      case 'speech_error':
-        final message = event['message'] as String? ??
-            'Speech recognition failed.';
-        final code = (event['code'] as num?)?.toInt() ?? 0;
-        debugPrint('[aurel.eyes] stt error code=$code message=$message');
-        _finishWatchdog?.cancel();
-        _finishWatchdog = null;
-        final pending = _pendingTranscript;
-        _pendingTranscript = null;
-        listening = false;
-        if (code != 7 && code != 6) {
-          voiceError = message;
-        }
-        if (pending != null && !pending.isCompleted) pending.complete(null);
-        break;
       case 'tts_done':
       case 'tts_error':
         if (!_remoteSpeech) _onSpeechFinished();
@@ -317,99 +316,213 @@ class VisionController extends ChangeNotifier {
   /// Called when the user presses and holds anywhere on the Eyes screen.
   Future<void> startListening() async {
     if (!isAndroid || !started || busy || _disposed) return;
-    if (_pendingTranscript != null) return;
+    if (!_state.canArm) return;
 
+    // Own this press before any await. A release during TTS stop or permission
+    // checking must be able to invalidate the arming attempt.
     final epoch = ++_listenEpoch;
-    _finishRequested = false;
-    _finishWatchdog?.cancel();
-    _finishWatchdog = null;
+    _holding = true;
+    _answerScene = null;
     if (speaking) await stopSpeaking();
+    if (_disposed || epoch != _listenEpoch || !_holding) {
+      _holding = false;
+      _state.finish();
+      return;
+    }
+    _state.arm();
+    if (phase != VisionPhase.arming) {
+      _holding = false;
+      return;
+    }
+
     final micReady = await _ensureMicrophonePermission();
     if (!micReady || _disposed || epoch != _listenEpoch) {
-      _safeNotify();
+      _holding = false;
+      _state.finish();
+      if (!micReady && !_disposed) {
+        await _speakError(
+          voiceError ?? 'Microphone access is required for hold-to-talk.',
+        );
+      }
       return;
     }
-    if (_finishRequested) {
-      // The finger was released while permissions were being checked.
-      _finishRequested = false;
+    if (!_holding) {
+      _state.finish();
+      return; // Released before the recorder was allowed to start.
+    }
+
+    final device = _device;
+    if (device == null) {
+      _holding = false;
+      _state.fail('audio bridge unavailable');
+      await _speakError('The Android audio bridge is unavailable.');
       return;
     }
 
-    final completer = Completer<String?>();
-    _pendingTranscript = completer;
-    listening = true;
+    try {
+      final startedRecording = await device.startVoiceNoteRecording(
+        fastStart: true,
+      );
+      if (!startedRecording) {
+        throw PlatformException(
+          code: 'RECORDING_FAILED',
+          message: 'The microphone did not start.',
+        );
+      }
+    } on PlatformException catch (error) {
+      _holding = false;
+      _state.fail('microphone failed');
+      await _speakError(error.message ?? 'Could not start the microphone.');
+      return;
+    } catch (_) {
+      _holding = false;
+      _state.fail('microphone failed');
+      await _speakError('Could not start the microphone.');
+      return;
+    }
+
+    _recordingActive = true;
+    if (_disposed || epoch != _listenEpoch) {
+      _holding = false;
+      await _stopAndDeleteRecording();
+      _state.finish();
+      return;
+    }
+
     liveTranscript = null;
     voiceError = null;
+    _state.armed();
     _safeNotify();
-    try {
-      await _methods.invokeMethod('startListening');
-    } catch (error) {
-      _pendingTranscript = null;
-      listening = false;
-      voiceError = error is PlatformException
-          ? (error.message ?? 'Speech recognition is unavailable.')
-          : 'Speech recognition is unavailable.';
-      _safeNotify();
-      return;
-    }
-    if (_finishRequested) unawaited(_finishNativeListening());
+    debugPrint('[aurel.eyes] recorder live');
 
-    String? text;
-    try {
-      text = await completer.future.timeout(const Duration(seconds: 30));
-    } on TimeoutException {
-      text = null;
-      unawaited(_methods.invokeMethod('stopListening').catchError((_) => null));
+    if (_state.consumeReleasePending() || !_holding) {
+      unawaited(finishListening());
     }
-    if (_disposed || epoch != _listenEpoch) return;
-    _pendingTranscript = null;
-    listening = false;
-    _finishRequested = false;
-    if (text == null || text.trim().isEmpty) {
-      voiceError = 'I didn’t catch that. Hold and try again.';
-      _safeNotify();
-      return;
-    }
-    await ask(text, fromVoice: true);
   }
 
-  /// Called when the user releases the hold. Finalizes recognition and lets
-  /// the result flow into [ask].
+  /// Called when the user releases the hold. Stops the recorder, transcribes
+  /// with Sarvam, and routes the transcript into [ask].
   Future<void> finishListening() async {
-    _finishRequested = true;
-    if (!listening) return;
-    await _finishNativeListening();
-    _finishWatchdog?.cancel();
-    _finishWatchdog = Timer(const Duration(seconds: 6), () {
-      if (_disposed || _pendingTranscript == null) return;
-      debugPrint('[aurel.eyes] stt finalize timeout');
-      voiceError = 'I didn’t catch that. Hold and try again.';
-      _cancelListening();
-      _safeNotify();
-    });
+    _holding = false;
+    _state.requestRelease();
+    if (phase == VisionPhase.arming) return; // Finalized by startListening.
+    if (phase != VisionPhase.finalizing) return; // Idempotent release.
+    _captureReleaseScene();
+    final epoch = _listenEpoch;
+
+    final recording = await _stopRecording();
+    if (_disposed || epoch != _listenEpoch) {
+      if (recording != null) await _deleteRecording(recording);
+      _state.finish();
+      return;
+    }
+    if (recording == null) {
+      _state.fail('recording unavailable');
+      await _speakError(
+        voiceError ?? 'The recording could not be saved. Hold and try again.',
+      );
+      return;
+    }
+
+    _state.transcriptionStarted();
+    voiceError = null;
+    _safeNotify();
+    debugPrint('[aurel.eyes] transcribing ${recording.durationSeconds}s');
+    try {
+      final api = await _apiProvider?.call();
+      if (api == null) {
+        throw StateError(
+          'Cloud speech is not configured. Open Settings and connect the AUREL backend.',
+        );
+      }
+      final result = await api
+          .transcribe(
+            filePath: recording.path,
+            durationSeconds: recording.durationSeconds,
+            language: settings.language,
+          )
+          .timeout(const Duration(seconds: 60));
+      if (result.usage != null) _onUsage?.call(result.usage!);
+      if (_disposed || epoch != _listenEpoch) return;
+      final text = result.transcript.trim();
+      // The transcript is all we need. Remove the WAV before the answer is
+      // spoken rather than holding raw audio until playback finishes.
+      await _deleteRecording(recording);
+      if (text.isEmpty) {
+        _state.fail('empty transcript');
+        await _speakError('I didn’t catch that. Hold and ask again.');
+        return;
+      }
+      liveTranscript = text;
+      _state.analysisStarted();
+      await ask(text, fromVoice: true);
+    } on AurelApiException catch (error) {
+      _state.fail('transcription failed');
+      await _speakError(error.message);
+    } catch (error) {
+      _state.fail('transcription failed');
+      await _speakError(
+        error is StateError
+            ? error.message
+            : 'I couldn’t reach the speech service. Check the AUREL backend and try again.',
+      );
+    } finally {
+      await _deleteRecording(recording);
+      if (phase == VisionPhase.transcribing) _state.finish();
+    }
   }
 
-  Future<void> _finishNativeListening() async {
+  void _captureReleaseScene() {
+    final current = scene;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _answerScene = isSceneFresh(current, nowMs: now) ? current : null;
+  }
+
+  Future<VoiceNoteRecording?> _stopRecording() async {
+    if (!_recordingActive) return null;
+    _recordingActive = false;
     try {
-      await _methods.invokeMethod('finishListening');
+      return await _device?.stopVoiceNoteRecording();
+    } on PlatformException catch (error) {
+      voiceError = error.message ?? 'The recording could not be saved.';
+      return null;
+    } catch (_) {
+      voiceError = 'The recording could not be saved.';
+      return null;
+    }
+  }
+
+  Future<void> _deleteRecording(VoiceNoteRecording recording) async {
+    await _device?.deleteVoiceNoteRecording(recording.path);
+  }
+
+  Future<void> _stopAndDeleteRecording() async {
+    if (!_recordingActive) return;
+    _recordingActive = false;
+    try {
+      final recording = await _device?.stopVoiceNoteRecording();
+      if (recording != null) await _deleteRecording(recording);
     } catch (_) {}
   }
 
-  void _cancelListening() {
+  Future<void> _cancelListening() async {
+    _holding = false;
     _listenEpoch++;
-    _finishRequested = false;
-    _finishWatchdog?.cancel();
-    _finishWatchdog = null;
-    final pending = _pendingTranscript;
-    _pendingTranscript = null;
-    listening = false;
-    if (pending != null && !pending.isCompleted) pending.complete(null);
-    unawaited(_methods.invokeMethod('stopListening').catchError((_) => null));
+    _answerScene = null;
+    _state.finish();
+    await _stopAndDeleteRecording();
   }
 
   Future<void> cancelListening() async {
-    _cancelListening();
+    await _cancelListening();
     _safeNotify();
+  }
+
+  Future<void> _speakError(String message) async {
+    voiceError = message;
+    _state.fail(message);
+    _safeNotify();
+    await _speak(message);
   }
 
   // ---------------------------------------------------------------------------
@@ -423,15 +536,22 @@ class VisionController extends ChangeNotifier {
 
   Future<void> _speak(String text) async {
     final clean = text.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (clean.isEmpty || _disposed) return;
+    if (clean.isEmpty || _disposed) {
+      _state.finish();
+      return;
+    }
     lastSpoken = clean;
     addLog(fromUser: false, text: clean);
-    if (!settings.speechEnabled) return;
+    if (!settings.speechEnabled) {
+      _state.finish();
+      _safeNotify();
+      return;
+    }
 
-    _cancelListening();
+    await _cancelListening();
     final generation = ++_speechGeneration;
     _remoteSpeech = false;
-    speaking = true;
+    _state.speakingStarted();
     _safeNotify();
     _speechWatchdog?.cancel();
     _speechWatchdog = Timer(_watchdogFor(clean), () {
@@ -481,11 +601,12 @@ class VisionController extends ChangeNotifier {
   }
 
   void _onSpeechFinished() {
+    if (phase != VisionPhase.speaking) return;
     _speechWatchdog?.cancel();
     _speechWatchdog = null;
-    if (!speaking) return;
-    speaking = false;
     _remoteSpeech = false;
+    _answerScene = null;
+    _state.finish();
     _safeNotify();
   }
 
@@ -494,14 +615,14 @@ class VisionController extends ChangeNotifier {
     _speechWatchdog?.cancel();
     _speechWatchdog = null;
     _remoteSpeech = false;
-    final wasSpeaking = speaking;
-    speaking = false;
+    final wasSpeaking = phase == VisionPhase.speaking;
     try {
       await _tts.stop();
     } catch (_) {}
     try {
       await _methods.invokeMethod('stopSpeaking');
     } catch (_) {}
+    _state.finish();
     if (wasSpeaking) _safeNotify();
   }
 
@@ -513,12 +634,21 @@ class VisionController extends ChangeNotifier {
     );
   }
 
+  Future<void> announceMicrophoneNeeded() async {
+    await _speakError(
+      voiceError ??
+          (hindi
+              ? 'माइक्रोफ़ोन की अनुमति चाहिए। सेटिंग्स में अनुमति दीजिए।'
+              : 'Microphone permission is required. Allow it in Android Settings.'),
+    );
+  }
+
   Future<void> announceSafety() async {
     await _speak(
       hindi
           ? 'ऑरेल आइज़ एक सहायक है, आपकी छड़ी या गाइड डॉग का विकल्प नहीं। दूरी अनुमानित होती है और मैं रास्ता सुरक्षित होने की गारंटी नहीं दे सकता।'
           : 'AUREL Eyes is an assistant, not a replacement for your cane or guide dog. '
-              'Distances are estimates and I cannot guarantee that a path is safe.',
+                'Distances are estimates and I cannot guarantee that a path is safe.',
     );
   }
 
@@ -537,14 +667,22 @@ class VisionController extends ChangeNotifier {
 
   Future<void> scan({bool detailed = false}) async {
     if (busy || !started || _disposed) return;
-    await _poll();
-    if (_disposed) return;
-    final current = scene;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (current == null ||
-        now - current.timestampMs > 8000 ||
-        !current.cameraReady) {
-      await _speak(hindi ? 'कैमरा शुरू हो रहा है।' : 'Camera is starting.');
+    if (!_state.canAnalyze && phase != VisionPhase.analyzing) return;
+    _state.analysisStarted();
+    if (phase != VisionPhase.analyzing) return;
+
+    if (_answerScene == null) {
+      await _poll();
+      if (_disposed) return;
+      _captureReleaseScene();
+    }
+    final current = _answerScene;
+    if (current == null) {
+      await _speakError(
+        hindi
+            ? 'कैमरा अभी तैयार नहीं है। स्क्रीन दबाकर फिर पूछिए।'
+            : 'The camera is not ready. Hold and ask again.',
+      );
       return;
     }
     await _speak(sceneSummary(current, detailed: detailed, hindi: hindi));
@@ -553,7 +691,9 @@ class VisionController extends ChangeNotifier {
   Future<void> ask(String input, {bool fromVoice = false}) async {
     final text = input.trim();
     if (text.isEmpty) return;
-    _processing = true;
+    if (!_state.canAnalyze && phase != VisionPhase.analyzing) return;
+    _state.analysisStarted();
+    if (phase != VisionPhase.analyzing) return;
     addLog(fromUser: true, text: text);
     final normalized = text
         .toLowerCase()
@@ -561,106 +701,66 @@ class VisionController extends ChangeNotifier {
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
     try {
-      if (normalized == 'stop' ||
-          normalized == 'quiet' ||
-          normalized == 'be quiet' ||
-          normalized == 'cancel' ||
-          normalized == 'रुको' ||
-          normalized == 'चुप') {
-        await stopSpeaking();
-        return;
+      switch (classifyVisionIntent(normalized)) {
+        case VisionIntent.stop:
+          await stopSpeaking();
+          return;
+        case VisionIntent.repeat:
+          await repeatLast();
+          return;
+        case VisionIntent.readText:
+          await readText();
+          return;
+        case VisionIntent.languageHindi:
+          await _setLanguage('hi-IN', announce: true);
+          return;
+        case VisionIntent.languageEnglish:
+          await _setLanguage('en-IN', announce: true);
+          return;
+        case VisionIntent.countPeople:
+          if (!await _requireAnswerScene()) return;
+          final count = _answerScene!.objects
+              .where((o) => o.label == 'person')
+              .length;
+          await _speak(
+            count == 0
+                ? (hindi ? 'कोई व्यक्ति नहीं दिख रहा।' : 'No person in view.')
+                : (hindi
+                      ? '$count ${count == 1 ? 'व्यक्ति' : 'लोग'} दिख रहे हैं।'
+                      : '$count ${count == 1 ? 'person' : 'people'} in view.'),
+          );
+          return;
+        case VisionIntent.safety:
+          if (!await _requireAnswerScene()) return;
+          await _safetyAnswer();
+          return;
+        case VisionIntent.findObject:
+          if (!await _requireAnswerScene()) return;
+          await _objectQuery(normalized);
+          return;
+        case VisionIntent.describeScene:
+          await scan(
+            detailed:
+                normalized.contains('describe') ||
+                normalized.contains('more detail') ||
+                normalized.contains('और बताओ'),
+          );
+          return;
       }
-      if (normalized == 'repeat' ||
-          normalized == 'say that again' ||
-          normalized == 'दोहराओ') {
-        await repeatLast();
-        return;
-      }
-      if (normalized.contains('read') ||
-          normalized.contains('what does it say') ||
-          normalized.contains('what is written') ||
-          normalized.contains('पढ़ो') ||
-          normalized.contains('पढ़िए')) {
-        await readText();
-        return;
-      }
-      if (normalized == 'hindi' ||
-          normalized.contains('speak hindi') ||
-          normalized.contains('हिंदी में')) {
-        await _setLanguage('hi-IN', announce: true);
-        return;
-      }
-      if (normalized == 'english' ||
-          normalized.contains('speak english') ||
-          normalized.contains('अंग्रेज़ी में')) {
-        await _setLanguage('en-IN', announce: true);
-        return;
-      }
-      if (normalized.contains('how many people') ||
-          normalized.contains('count people') ||
-          normalized.contains('कितने लोग')) {
-        final count = scene?.objects.where((o) => o.label == 'person').length ?? 0;
-        await _speak(
-          count == 0
-              ? (hindi ? 'कोई व्यक्ति नहीं दिख रहा।' : 'No person in view.')
-              : (hindi
-                  ? '$count ${count == 1 ? 'व्यक्ति' : 'लोग'} दिख रहे हैं।'
-                  : '$count ${count == 1 ? 'person' : 'people'} in view.'),
-        );
-        return;
-      }
-      if (normalized.contains('is it clear') ||
-          normalized.contains('can i walk') ||
-          normalized.contains('safe to walk') ||
-          normalized.contains('anything in my way') ||
-          normalized.contains('obstacle') ||
-          normalized.contains('रास्ता साफ')) {
-        await _safetyAnswer();
-        return;
-      }
-      if (normalized.contains('describe more') ||
-          normalized.contains('more detail') ||
-          normalized.contains('more details') ||
-          normalized.contains('और बताओ')) {
-        await scan(detailed: true);
-        return;
-      }
-      if (normalized.contains('what do you see') ||
-          normalized.contains('what can you see') ||
-          normalized.contains('what is in front') ||
-          normalized.contains('what s in front') ||
-          normalized.contains('whats in front') ||
-          normalized.contains('look around') ||
-          normalized.contains('scan') ||
-          normalized.contains('describe') ||
-          normalized.contains('what is this') ||
-          normalized.contains('what s this') ||
-          normalized.contains('सामने क्या') ||
-          normalized.contains('क्या दिख')) {
-        await scan(detailed: normalized.contains('describe'));
-        return;
-      }
-      if (normalized.contains('where') ||
-          normalized.contains('how far') ||
-          normalized.contains('find') ||
-          normalized.contains('is there') ||
-          normalized.contains('do you see') ||
-          normalized.contains('can you see') ||
-          normalized.contains('कहाँ') ||
-          normalized.contains('कितनी दूर')) {
-        await _objectQuery(normalized);
-        return;
-      }
-
-      await _speak(
-        hindi
-            ? 'स्क्रीन पर दबाकर रखिए और पूछिए सामने क्या है।'
-            : 'Hold the screen and ask what is in front of you.',
-      );
     } finally {
-      _processing = false;
+      if (phase == VisionPhase.analyzing) _state.finish();
       if (!_disposed) _safeNotify();
     }
+  }
+
+  Future<bool> _requireAnswerScene() async {
+    if (_answerScene != null) return true;
+    await _speakError(
+      hindi
+          ? 'कैमरा अभी तैयार नहीं है। स्क्रीन दबाकर फिर पूछिए।'
+          : 'The camera is not ready. Hold and ask again.',
+    );
+    return false;
   }
 
   Future<void> _objectQuery(String normalized) async {
@@ -668,15 +768,49 @@ class VisionController extends ChangeNotifier {
         .replaceFirst(RegExp(r'^(please\s+)?'), '')
         .replaceFirst(RegExp(r'^(can you|could you|do you)\s+'), '')
         .replaceFirst(
-          RegExp(r'^(find|where is|where are|how far is|how far are|is there|do you see|can you see)\s+'),
+          RegExp(
+            r'^(find|where is|where are|how far is|how far are|is there|do you see|can you see)\s+',
+          ),
           '',
         )
         .replaceFirst(RegExp(r'^(the|a|an|my|our)\s+'), '')
-        .replaceFirst(RegExp(r'\s+(in front of me|ahead|around|here|please)$'), '')
+        .replaceFirst(
+          RegExp(r'\s+(in front of me|ahead|around|here|please)$'),
+          '',
+        )
+        .replaceFirst(
+          RegExp(r'\s+(कहाँ|कहां|कितनी दूर)(\s+है)?$'),
+          '',
+        )
         .trim();
+    const hindiObjects = {
+      'कुर्सी': 'chair',
+      'मेज़': 'table',
+      'मेज': 'table',
+      'बोतल': 'bottle',
+      'कप': 'cup',
+      'कटोरा': 'bowl',
+      'किताब': 'book',
+      'लैपटॉप': 'laptop',
+      'फ़ोन': 'cell phone',
+      'फोन': 'cell phone',
+      'टीवी': 'tv',
+      'बैग': 'backpack',
+      'कार': 'car',
+      'मोटरसाइकिल': 'motorcycle',
+      'साइकिल': 'bicycle',
+      'बस': 'bus',
+      'ट्रक': 'truck',
+      'कुत्ता': 'dog',
+      'बिल्ली': 'cat',
+      'व्यक्ति': 'person',
+      'आदमी': 'person',
+    };
+    query = hindiObjects[query] ?? query;
+    final current = _answerScene;
     if (query == 'it' || query == 'that' || query == 'this') {
-      query = scene?.objects.isNotEmpty == true
-          ? scene!.objects.first.label
+      query = current?.objects.isNotEmpty == true
+          ? current!.objects.first.label
           : query;
     }
     if (query.isEmpty) {
@@ -704,7 +838,7 @@ class VisionController extends ChangeNotifier {
       );
       return;
     }
-    final object = scene?.bestFor(query);
+    final object = current?.bestFor(query);
     if (object == null) {
       await _speak(
         hindi
@@ -713,16 +847,20 @@ class VisionController extends ChangeNotifier {
       );
       return;
     }
-    await _speak(findAnswer(scene, query, hindi: hindi));
+    await _speak(findAnswer(current, query, hindi: hindi));
   }
 
   Future<void> _safetyAnswer() async {
-    final objects = scene?.objects ?? const <VisionObject>[];
-    final nearest = objects
-        .where((o) => o.zone == 'center' || o.zone == 'left' || o.zone == 'right')
-        .where((o) => o.distanceM < 3.0)
-        .toList()
-      ..sort((a, b) => a.distanceM.compareTo(b.distanceM));
+    final objects = _answerScene?.objects ?? const <VisionObject>[];
+    final nearest =
+        objects
+            .where(
+              (o) =>
+                  o.zone == 'center' || o.zone == 'left' || o.zone == 'right',
+            )
+            .where((o) => o.distanceM < 3.0)
+            .toList()
+          ..sort((a, b) => a.distanceM.compareTo(b.distanceM));
     if (nearest.isEmpty) {
       await _speak(
         hindi
@@ -741,6 +879,8 @@ class VisionController extends ChangeNotifier {
 
   Future<void> readText() async {
     if (busy || !isAndroid || _disposed) return;
+    if (!_state.canAnalyze && phase != VisionPhase.analyzing) return;
+    _state.analysisStarted();
     busy = true;
     _safeNotify();
     try {
@@ -766,10 +906,13 @@ class VisionController extends ChangeNotifier {
       await _speak(spoken);
     } catch (_) {
       await _speak(
-        hindi ? 'पढ़ नहीं पाया। फ़ोन पास लाइए।' : 'Could not read that. Move the phone closer.',
+        hindi
+            ? 'पढ़ नहीं पाया। फ़ोन पास लाइए।'
+            : 'Could not read that. Move the phone closer.',
       );
     } finally {
       busy = false;
+      if (phase == VisionPhase.analyzing) _state.finish();
       _safeNotify();
     }
   }
@@ -784,7 +927,9 @@ class VisionController extends ChangeNotifier {
     } catch (_) {}
     if (announce) {
       await _speak(
-        language.startsWith('hi') ? 'अब हिंदी में सुनूंगा।' : 'Speaking English now.',
+        language.startsWith('hi')
+            ? 'अब हिंदी में सुनूंगा।'
+            : 'Speaking English now.',
       );
     }
   }
@@ -815,19 +960,12 @@ class VisionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _listenEpoch++;
-    final pending = _pendingTranscript;
-    _pendingTranscript = null;
-    if (pending != null && !pending.isCompleted) pending.complete(null);
     _pollTimer?.cancel();
     _speechWatchdog?.cancel();
-    _finishWatchdog?.cancel();
     _eventsSub?.cancel();
     _speechGeneration++;
-    unawaited(
-      _tts.stop().then((_) => _tts.dispose()).catchError((_) {}),
-    );
-    unawaited(_methods.invokeMethod('stopListening').catchError((_) => null));
+    unawaited(_cancelListening());
+    unawaited(_tts.stop().then((_) => _tts.dispose()).catchError((_) {}));
     unawaited(_methods.invokeMethod('stopSpeaking').catchError((_) => null));
     unawaited(_methods.invokeMethod('stop').catchError((_) => null));
     super.dispose();

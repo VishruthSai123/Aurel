@@ -108,4 +108,67 @@ void main() {
     expect(prettyLabel('cell phone'), 'phone');
     expect(labelHindi('chair'), 'कुर्सी');
   });
+
+  test('Eyes intent matching is ordered and whole-word safe', () {
+    expect(classifyVisionIntent('Stop'), VisionIntent.stop);
+    expect(classifyVisionIntent('be quiet please'), VisionIntent.stop);
+    expect(classifyVisionIntent('say that again'), VisionIntent.repeat);
+    expect(classifyVisionIntent('read this label'), VisionIntent.readText);
+    expect(
+      classifyVisionIntent('I already know it'),
+      isNot(VisionIntent.readText),
+    );
+    expect(classifyVisionIntent('how many people are here'), VisionIntent.countPeople);
+    expect(classifyVisionIntent('is it clear to walk'), VisionIntent.safety);
+    expect(classifyVisionIntent('where is the chair'), VisionIntent.findObject);
+    expect(classifyVisionIntent('is there a bottle'), VisionIntent.findObject);
+    expect(
+      classifyVisionIntent('what do you see'),
+      VisionIntent.describeScene,
+    );
+    expect(
+      classifyVisionIntent('describe what is in front of me'),
+      VisionIntent.describeScene,
+    );
+    expect(
+      classifyVisionIntent('somewhere quiet'),
+      VisionIntent.stop,
+    );
+    expect(
+      classifyVisionIntent('tell me a story'),
+      VisionIntent.describeScene,
+    );
+  });
+
+  test('release-time scene rejects stale or not-ready frames', () {
+    VisionScene frame({required int ageMs, bool ready = true}) => VisionScene(
+      timestampMs: DateTime.now().millisecondsSinceEpoch - ageMs,
+      width: 480,
+      height: 640,
+      fps: 12,
+      torch: false,
+      light: 'ok',
+      objects: [_object()],
+      cameraReady: ready,
+      detectorReady: true,
+    );
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    expect(isSceneFresh(frame(ageMs: 250), nowMs: now), isTrue);
+    expect(isSceneFresh(frame(ageMs: 1999), nowMs: now), isTrue);
+    expect(isSceneFresh(frame(ageMs: 2200), nowMs: now), isFalse);
+    expect(isSceneFresh(frame(ageMs: 100, ready: false), nowMs: now), isFalse);
+    expect(isSceneFresh(null, nowMs: now), isFalse);
+  });
+
+  test('Eyes intent matching handles Hindi questions', () {
+    expect(classifyVisionIntent('रुको'), VisionIntent.stop);
+    expect(classifyVisionIntent('दोहराओ'), VisionIntent.repeat);
+    expect(classifyVisionIntent('यह पढ़ो'), VisionIntent.readText);
+    expect(classifyVisionIntent('कितने लोग हैं'), VisionIntent.countPeople);
+    expect(classifyVisionIntent('रास्ता साफ है'), VisionIntent.safety);
+    expect(classifyVisionIntent('कुर्सी कहाँ है'), VisionIntent.findObject);
+    expect(classifyVisionIntent('सामने क्या है'), VisionIntent.describeScene);
+    expect(classifyVisionIntent('हिंदी में बोलो'), VisionIntent.languageHindi);
+  });
 }

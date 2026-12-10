@@ -224,6 +224,160 @@ class VoiceLifecycle {
   }
 }
 
+/// Stages that can stall while opening a live voice session.
+enum VoiceStartStage { token, room, audio }
+
+enum VoiceFailureKind {
+  backendUnreachable,
+  authRequired,
+  quotaExceeded,
+  livekitUnavailable,
+  tokenRejected,
+  agentUnavailable,
+  microphoneDenied,
+  audioRoute,
+  timedOut,
+  unknown,
+}
+
+extension VoiceFailureKindLabel on VoiceFailureKind {
+  String get label => switch (this) {
+    VoiceFailureKind.backendUnreachable => 'BACKEND UNREACHABLE',
+    VoiceFailureKind.authRequired => 'SIGN-IN REQUIRED',
+    VoiceFailureKind.quotaExceeded => 'USAGE LIMIT',
+    VoiceFailureKind.livekitUnavailable => 'LIVEKIT UNREACHABLE',
+    VoiceFailureKind.tokenRejected => 'ROOM TOKEN REJECTED',
+    VoiceFailureKind.agentUnavailable => 'VOICE AGENT UNAVAILABLE',
+    VoiceFailureKind.microphoneDenied => 'MICROPHONE BLOCKED',
+    VoiceFailureKind.audioRoute => 'AUDIO ROUTE FAILED',
+    VoiceFailureKind.timedOut => 'CONNECTION TIMED OUT',
+    VoiceFailureKind.unknown => 'CONNECTION FAILED',
+  };
+}
+
+class VoiceFailure {
+  const VoiceFailure(this.kind, this.message);
+
+  final VoiceFailureKind kind;
+  final String message;
+
+  String get label => kind.label;
+}
+
+/// One startup budget split into stages. The stage durations add up to less
+/// than [total], leaving a small teardown margin inside the hard deadline.
+class VoiceStartupBudget {
+  const VoiceStartupBudget({
+    this.token = const Duration(seconds: 8),
+    this.room = const Duration(seconds: 22),
+    this.agentJoin = const Duration(seconds: 15),
+    this.audio = const Duration(seconds: 8),
+    this.total = const Duration(seconds: 45),
+  });
+
+  final Duration token;
+  final Duration room;
+  final Duration agentJoin;
+  final Duration audio;
+  final Duration total;
+
+  bool get fitsInsideTotal =>
+      token + room + audio <= total && agentJoin <= total;
+}
+
+/// Converts a low-level start failure into a short, actionable product error.
+/// Nothing here exposes a raw provider or LiveKit exception to the UI.
+VoiceFailure classifyVoiceStartFailure({
+  required VoiceStartStage stage,
+  required bool timedOut,
+  required bool roomConnected,
+  required bool agentJoined,
+  String? apiCode,
+  String? apiMessage,
+}) {
+  final code = (apiCode ?? '').toLowerCase();
+  final message = (apiMessage ?? '').trim();
+
+  if (stage == VoiceStartStage.token) {
+    if (code == 'quota_exceeded') {
+      return VoiceFailure(
+        VoiceFailureKind.quotaExceeded,
+        message.isEmpty
+            ? 'Your voice allowance is used up. Open Plans to continue.'
+            : message,
+      );
+    }
+    if (code == 'session_active') {
+      return VoiceFailure(
+        VoiceFailureKind.quotaExceeded,
+        message.isEmpty
+            ? 'A voice session is still open. Retry to close it and start again.'
+            : message,
+      );
+    }
+    if (code == 'auth_required' ||
+        code == 'unauthorized' ||
+        code == 'invalid_token') {
+      return VoiceFailure(
+        VoiceFailureKind.authRequired,
+        message.isEmpty
+            ? 'Sign in again before starting a live conversation.'
+            : message,
+      );
+    }
+    if (timedOut) {
+      return const VoiceFailure(
+        VoiceFailureKind.backendUnreachable,
+        'The AUREL backend did not answer in time. Check that it is running and reachable, then retry.',
+      );
+    }
+    return VoiceFailure(
+      VoiceFailureKind.backendUnreachable,
+      message.isEmpty
+          ? 'The AUREL backend could not issue a voice token. Retry in a moment.'
+          : message,
+    );
+  }
+
+  if (stage == VoiceStartStage.room) {
+    if (timedOut && roomConnected && !agentJoined) {
+      return const VoiceFailure(
+        VoiceFailureKind.agentUnavailable,
+        'The room opened, but the AUREL voice agent did not join. Start the backend agent and retry.',
+      );
+    }
+    if (timedOut && !roomConnected) {
+      return const VoiceFailure(
+        VoiceFailureKind.livekitUnavailable,
+        'LiveKit did not open the room in time. Check the network and LiveKit configuration, then retry.',
+      );
+    }
+    if (roomConnected && !agentJoined) {
+      return const VoiceFailure(
+        VoiceFailureKind.agentUnavailable,
+        'The room opened, but the AUREL voice agent did not join. Start the backend agent and retry.',
+      );
+    }
+    if (!roomConnected) {
+      return const VoiceFailure(
+        VoiceFailureKind.tokenRejected,
+        'LiveKit could not accept the room connection. Retry; if it persists, check the LiveKit key and secret.',
+      );
+    }
+    return VoiceFailure(
+      VoiceFailureKind.unknown,
+      message.isEmpty
+          ? 'The voice room connected, but startup did not finish. Retry.'
+          : message,
+    );
+  }
+
+  return const VoiceFailure(
+    VoiceFailureKind.audioRoute,
+    'The room connected, but the microphone or audio route could not start. Check microphone permission and Bluetooth, then retry.',
+  );
+}
+
 /// Debounces active-speaker signals so a click, keyboard tap or one-word
 /// background noise cannot even enter the interruption-candidate state.
 class InterruptionGate {

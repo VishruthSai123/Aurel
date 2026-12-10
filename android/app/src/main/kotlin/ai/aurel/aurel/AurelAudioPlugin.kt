@@ -88,7 +88,7 @@ class AurelAudioPlugin(
                 stopMicTest()
                 result.success(true)
             }
-            "startRecording" -> startNoteRecording(result)
+            "startRecording" -> startNoteRecording(call, result)
             "stopRecording" -> stopNoteRecording(result)
             "isCallActive" -> result.success(isTelephonyCallActive())
             "deleteRecording" -> {
@@ -572,7 +572,8 @@ class AurelAudioPlugin(
     // Real voice-note recording (16 kHz mono WAV in the app cache)
     // ---------------------------------------------------------------------
 
-    private fun startNoteRecording(result: MethodChannel.Result) {
+    private fun startNoteRecording(call: MethodCall, result: MethodChannel.Result) {
+        val fastStart = call.argument<Boolean>("fastStart") ?: false
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -625,7 +626,10 @@ class AurelAudioPlugin(
                         audioManager.isBluetoothScoOn = true
                     } catch (_: Exception) {
                     }
-                    Thread.sleep(280)
+                    // Push-to-talk needs the first word. Eyes asks for a fast
+                    // start and accepts a shorter SCO settle window; voice
+                    // notes keep the longer route-stabilisation delay.
+                    Thread.sleep(if (fastStart) 80 else 280)
                 }
 
                 val minBuffer = AudioRecord.getMinBufferSize(

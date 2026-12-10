@@ -494,7 +494,7 @@ class AurelApiClient {
             headers: _headers,
             body: jsonEncode({'session_id': sessionId}),
           )
-          .timeout(const Duration(seconds: 20));
+          .timeout(const Duration(seconds: 8));
       final data = _decode(response);
       return _usage(data['usage']);
     } catch (_) {

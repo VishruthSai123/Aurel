@@ -251,6 +251,18 @@ class VisionScene {
       );
 }
 
+/// A release-time scene is only useful if it was captured by a ready camera
+/// within the last two seconds. Older frames are rejected instead of producing
+/// an answer about a scene the user has already left.
+bool isSceneFresh(
+  VisionScene? scene, {
+  required int nowMs,
+  Duration maxAge = const Duration(seconds: 2),
+}) {
+  if (scene == null || !scene.cameraReady) return false;
+  return nowMs - scene.timestampMs <= maxAge.inMilliseconds;
+}
+
 class VisionOcrResult {
   const VisionOcrResult({
     required this.text,
@@ -410,6 +422,118 @@ String sceneSummary(
   return hindi
       ? sentence
       : '${sentence[0].toUpperCase()}${sentence.substring(1)}';
+}
+
+enum VisionIntent {
+  stop,
+  repeat,
+  readText,
+  languageHindi,
+  languageEnglish,
+  countPeople,
+  safety,
+  findObject,
+  describeScene,
+}
+
+/// Deterministic, ordered intent matching for AUREL Eyes.
+///
+/// English uses whole-word matches so "already" never triggers "read" and
+/// "somewhere" never triggers "where". Hindi uses phrase containment because
+/// word boundaries are not reliable across scripts. Unmatched speech is a
+/// scene question, not a generic chatbot fallback.
+VisionIntent classifyVisionIntent(String input) {
+  final text = input
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^\w\s\u0900-\u097F]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (text.isEmpty) return VisionIntent.describeScene;
+
+  bool word(String value) => RegExp(
+    r'\b' + RegExp.escape(value) + r'\b',
+    caseSensitive: false,
+  ).hasMatch(text);
+
+  bool phrase(String value) => text.contains(value);
+
+  if (word('stop') ||
+      word('quiet') ||
+      word('cancel') ||
+      phrase('be quiet') ||
+      phrase('रुको') ||
+      phrase('चुप') ||
+      phrase('बंद')) {
+    return VisionIntent.stop;
+  }
+  if (word('repeat') ||
+      phrase('say that again') ||
+      phrase('फिर से') ||
+      phrase('दोहराओ')) {
+    return VisionIntent.repeat;
+  }
+  if (word('read') ||
+      phrase('read this') ||
+      phrase('read the') ||
+      phrase('what does it say') ||
+      phrase('what is written') ||
+      phrase('पढ़ो') ||
+      phrase('पढ़िए') ||
+      phrase('लिखा')) {
+    return VisionIntent.readText;
+  }
+  if (word('hindi') || phrase('हिंदी') || phrase('हिन्दी')) {
+    return VisionIntent.languageHindi;
+  }
+  if (word('english') || phrase('अंग्रेज़ी') || phrase('अंग्रेजी')) {
+    return VisionIntent.languageEnglish;
+  }
+  if (phrase('how many people') ||
+      phrase('count people') ||
+      phrase('कितने लोग')) {
+    return VisionIntent.countPeople;
+  }
+  if (phrase('is it clear') ||
+      phrase('can i walk') ||
+      phrase('safe to walk') ||
+      phrase('anything in my way') ||
+      word('obstacle') ||
+      word('obstacles') ||
+      phrase('रास्ता साफ') ||
+      phrase('रास्ता साफ़') ||
+      phrase('बाधा')) {
+    return VisionIntent.safety;
+  }
+
+  // These two phrases are scene descriptions even though they contain
+  // "do you see". Check them before the object-finding branch.
+  if (phrase('what do you see') || phrase('what can you see')) {
+    return VisionIntent.describeScene;
+  }
+  if (word('where') ||
+      phrase('how far') ||
+      word('find') ||
+      phrase('is there') ||
+      phrase('do you see') ||
+      phrase('can you see') ||
+      phrase('कहाँ') ||
+      phrase('कहां') ||
+      phrase('कितनी दूर')) {
+    return VisionIntent.findObject;
+  }
+  if (phrase('what is in front') ||
+      phrase('what s in front') ||
+      phrase('whats in front') ||
+      phrase('look around') ||
+      word('scan') ||
+      word('describe') ||
+      phrase('what is this') ||
+      phrase('what s this') ||
+      phrase('सामने क्या') ||
+      phrase('क्या दिख')) {
+    return VisionIntent.describeScene;
+  }
+  return VisionIntent.describeScene;
 }
 
 String findAnswer(
