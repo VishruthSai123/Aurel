@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -381,5 +382,6 @@ if __name__ == "__main__":
             api_key=settings.livekit_api_key,
             api_secret=settings.livekit_api_secret,
             agent_name=settings.livekit_agent_name,
+            port=int(os.getenv("AUREL_AGENT_PORT", "8081")),
         )
     )

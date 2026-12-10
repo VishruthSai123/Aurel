@@ -1,5 +1,76 @@
 # AUREL production deployment
 
+## Current managed deployment (no VPS)
+
+AUREL is currently deployed without a VPS:
+
+| Piece | Where | Address |
+| --- | --- | --- |
+| FastAPI API | Vercel (Mumbai `bom1`) | `https://aurel-api-nine.vercel.app` |
+| Voice + interpreter workers | LiveKit Cloud (India South, `ap-south`) | agent `CA_SfU4igbqQPbg` |
+| WebRTC media | LiveKit Cloud | `wss://budz-1piuqswl.livekit.cloud` |
+| Postgres/Auth | Supabase | existing project |
+
+The LiveKit free plan allows one deployed agent, so `backend/start_agents.py`
+supervises both workers in one container on ports 8081 and 8082. Both register
+separately (`aurel`, `aurel-translate`), so dispatch by agent name is unchanged.
+
+The release APK is built with:
+
+```powershell
+.\tools\build-production.ps1 -ApiUrl "https://aurel-api-nine.vercel.app"
+```
+
+Only that URL is compiled into the app. Provider keys are **not** in the APK.
+
+### Rotating API keys (no APK rebuild)
+
+The API reads keys from Vercel environment variables:
+
+```powershell
+vercel env rm SARVAM_API_KEY production --yes --cwd backend
+vercel env add SARVAM_API_KEY production --value "<new-key>" --sensitive --yes --cwd backend
+.\tools\deploy-vercel.ps1
+```
+
+Changing an environment variable only affects new deployments, so run the
+deploy script afterwards. It uploads `requirements.api.txt` as the temporary
+`requirements.txt` and restores the full worker requirements locally.
+
+The LiveKit workers read keys from LiveKit Cloud secrets. Update only the keys
+you need to change (omit `--overwrite`, which would delete the others):
+
+```powershell
+$path = Join-Path $env:TEMP "aurel-livekit-secrets.env"
+# Write the changed KEY=VALUE lines to $path, one per line, with no BOM.
+Push-Location backend
+lk agent update-secrets --id CA_SfU4igbqQPbg `
+  --secrets-file $path --ignore-empty-secrets --yes --legacy-auth
+Pop-Location
+```
+
+This restarts the agent container. The app keeps working after the workers
+re-register; no reinstall is required.
+
+### Redeploying code
+
+```powershell
+# API
+.\tools\deploy-vercel.ps1
+
+# LiveKit workers (builds backend/Dockerfile.agent remotely)
+Copy-Item backend\Dockerfile.agent backend\Dockerfile -Force
+Push-Location backend
+lk agent deploy . --config livekit.agent.toml --yes --legacy-auth
+Pop-Location
+git checkout -- backend/Dockerfile
+```
+
+The VPS/Caddy instructions below remain a portable fallback if you move off
+Vercel or LiveKit Cloud.
+
+## Self-hosted VPS path
+
 This is the production path for the AUREL app. It replaces:
 
 - `http://127.0.0.1:8000` and `adb reverse` with a public HTTPS API

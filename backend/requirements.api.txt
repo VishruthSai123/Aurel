@@ -1,0 +1,9 @@
+fastapi>=0.165
+httpx>=0.29
+psycopg[binary,pool]>=3.3
+livekit-api>=1.2
+python-dotenv>=1.2
+openai>=3.60
+python-multipart>=0.0.20
+google-auth>=2.40
+requests>=2.32

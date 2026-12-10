@@ -343,6 +343,16 @@ async def translate_interpreter(
     return await _mayura_translate(clean, target, source or None)
 
 
+async def translate(
+    text: str, target_language: str, source_language: str | None = None
+) -> str:
+    """Context-free translation for typed text."""
+    clean = (text or "").strip()
+    if not clean:
+        raise ProviderError("There is no text to translate.")
+    return await translate_interpreter(clean, target_language, source_language)
+
+
 def _extract_json(raw: str) -> dict[str, Any] | None:
     text = raw.strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
